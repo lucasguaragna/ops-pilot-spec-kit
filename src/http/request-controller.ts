@@ -7,6 +7,11 @@ import type { ResolvedSettings } from "./server.ts";
 
 const Params = z.object({ id: z.uuid() });
 
+/** The lookup body: the stored record with its error cut down to the class name. */
+export function toRequestReply(found: ReturnType<typeof findRequest>): RequestReply {
+  return RequestReply.parse({ ...found, error: found.error && { name: found.error.name } });
+}
+
 /** GET /requests/:id. It has no request context, so it records nothing and logs nothing. */
 export function getRequest(settings: ResolvedSettings): RequestHandler {
   return (req, res, next) => {
@@ -23,7 +28,7 @@ export function getRequest(settings: ResolvedSettings): RequestHandler {
         return;
       }
       try {
-        res.status(200).json(RequestReply.parse(findRequest(settings, params.data.id)));
+        res.status(200).json(toRequestReply(findRequest(settings, params.data.id)));
       } catch (error) {
         if (!(error instanceof RequestNotFoundError)) throw error;
         res.status(404).json(

@@ -145,6 +145,11 @@ export function toIssues(error: z.ZodError): Issue[] {
 
 /** The body of GET /requests/:id: the record plus its trace; each item is a trace event with its position. */
 export const RequestReply = RequestRecordObject.extend({
+  /**
+   * Only the error class name. The stored message stays in the database: the chat reply hid it
+   * (FR-011), so the lookup must not reveal it either. Strict, so a message can never slip through.
+   */
+  error: z.strictObject({ name: z.string() }).nullable(),
   trace: z.array(z.object({ position: z.number().int().nonnegative() }).and(TraceEventSchema)),
 }).refine(routeSourceMatchesRoute, routeSourceMatchesRouteIssue);
 export type RequestReply = z.infer<typeof RequestReply>;

@@ -369,6 +369,11 @@ describe("RequestReply and LookupErrorReply", () => {
     assert.ok(RequestReply.safeParse({ ...record, trace: [], route: null, routeSource: null }).success);
   });
 
+  it("RequestReply carries only the error name, never the stored message", () => {
+    assert.ok(RequestReply.safeParse({ ...record, error: { name: "TypeError" } }).success);
+    assert.equal(RequestReply.safeParse({ ...record, error: { name: "TypeError", message: "boom" } }).success, false);
+  });
+
   it("RequestReply rejects a trace event without a position", () => {
     const { position: _position, ...event } = record.trace[1]!;
     assert.equal(RequestReply.safeParse({ ...record, trace: [event] }).success, false);

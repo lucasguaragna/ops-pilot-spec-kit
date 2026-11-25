@@ -840,11 +840,11 @@ components:
           description: How long the request took, in milliseconds.
         error:
           type: [object, 'null']
-          required: [name, message]
-          description: The error that ended the request, or `null`. The message is the server-side text, not the caller's.
+          required: [name]
+          additionalProperties: false
+          description: The class name of the error that ended the request, or `null`. The error message is stored server-side only and never returned, like the chat reply.
           properties:
             name: { type: string, description: "Class name of the error." }
-            message: { type: string }
         metrics:
           oneOf:
             - $ref: '#/components/schemas/Metrics'

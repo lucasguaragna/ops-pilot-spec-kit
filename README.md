@@ -284,7 +284,7 @@ An example `request_finished` line:
 
 Log lines hold metadata only: names, ids, counts, timings, and statuses. They never hold message
 text, answers, tool args or results, error messages, or user ids. The full error message is stored
-only in the `requests` table, and `GET /requests/:id` returns it in `error`.
+only in the `requests` table; `GET /requests/:id` returns only its class name in `error`.
 
 ### Model fallback
 

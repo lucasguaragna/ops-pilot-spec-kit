@@ -10,7 +10,7 @@ import { captureLogger } from "../testing/capture-logger.ts";
 import { FakeConversationStore } from "../testing/fake-conversation-store.ts";
 import { providerError } from "../testing/provider-errors.ts";
 import { ScriptedChatModel } from "../testing/scripted-chat-model.ts";
-import { FailingRequestStore } from "../testing/fake-request-store.ts";
+import { FailingRequestStore, FakeRequestStore } from "../testing/fake-request-store.ts";
 import { closeServers, completed, fakeRouter, fakeStrategy, getRequest, postChatRaw, settingsFor, startServer } from "../testing/test-server.ts";
 import { BackgroundTasks } from "./background-tasks.ts";
 
@@ -238,6 +238,34 @@ describe("GET /requests/:id: lookup after a reply (US2)", () => {
     assert.equal(stored.status, 200);
     assert.equal(stored.json.outcome, "internal");
     assert.equal(stored.json.error.name, "TypeError");
+  });
+
+  it("never returns the stored error message, which the chat reply hid too (FR-011)", async () => {
+    const secret = "MARK-INTERNAL-9c2e";
+    class LeakyConversations extends FakeConversationStore {
+      override create(): never {
+        throw new TypeError(`connect failed at /srv/opspilot ${secret}`);
+      }
+    }
+    const leakyRun = fakeStrategy("react", {
+      stopReason: "error",
+      answer: null,
+      error: { name: "Error", message: `provider said ${secret}` },
+      trace: [],
+      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, modelUsed: null },
+    });
+    for (const extra of [{ conversations: new LeakyConversations() }, {}]) {
+      const requests = new FakeRequestStore();
+      const baseUrl = await startServer(settingsFor({ react: leakyRun }, { ...extra, requests }));
+      const { reply, stored } = await postAndLookup(baseUrl, validBody);
+      assert.ok([500, 502].includes(reply.status));
+      assert.ok(!JSON.stringify(reply.json).includes(secret), "the chat reply leaked the message");
+      assert.equal(stored.status, 200);
+      assert.deepEqual(Object.keys(stored.json.error), ["name"]);
+      assert.ok(!JSON.stringify(stored.json).includes(secret), "the lookup leaked the message");
+      // The database still keeps the full text for whoever reads it directly (research R4).
+      assert.match(requests.find(reply.json.requestId)?.error?.message ?? "", new RegExp(secret));
+    }
   });
 
   it("an unknown UUID gives 404 request_not_found with the id", async () => {

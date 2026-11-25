@@ -79,7 +79,8 @@ These schemas validate the bodies in `http/schemas.ts`:
 - `trace` is ordered by `position`, ascending, and may be `[]`.
 - For each item, dropping `position` gives an event that matches `TraceEventSchema` exactly. The
   list without positions equals the `trace` the chat reply carried.
-- `error` is `{ "name": string, "message": string }` or `null`. `metrics` is an object or `null`.
+- `error` is `{ "name": string }` or `null`: only the class name. The stored message (research R4)
+  is never returned, because the chat reply hid it too (FR-011). `metrics` is an object or `null`.
   [data-model.md](../data-model.md) says when each is set.
 - The reply is parsed with `RequestReply` before it is sent. The schema is built from
   `RequestRecordSchema` and `trace: z.array(z.object({ position }).and(TraceEventSchema))`.
