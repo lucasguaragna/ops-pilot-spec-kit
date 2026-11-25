@@ -111,3 +111,11 @@ export class ModelUnavailableError extends Error {
     this.name = MODEL_UNAVAILABLE_ERROR_NAME;
   }
 }
+
+/** A request named a request id the store does not have. Not a DomainError: the model never sees it. */
+export class RequestNotFoundError extends Error {
+  constructor(readonly requestId: string) {
+    super(`Request not found: ${requestId}`);
+    this.name = "RequestNotFoundError";
+  }
+}

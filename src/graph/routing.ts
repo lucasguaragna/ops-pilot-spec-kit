@@ -1,12 +1,9 @@
 import { z } from "zod";
 import { UnknownStrategyError } from "../domain/errors.ts";
-import type { NodeName, Route, RouteDecision } from "../domain/types.ts";
+import { ROUTES } from "../domain/types.ts";
+import type { Route, RouteDecision } from "../domain/types.ts";
 
-/** The strategies the graph can run, in the order the router's table lists them. */
-export const ROUTES = ["react", "plan-execute", "reflect"] as const satisfies readonly Route[];
-
-/** Every node of the production graph, in graph order. */
-export const NODE_NAMES = ["context", "router", ...ROUTES, "response"] as const satisfies readonly NodeName[];
+export { ROUTES, NODE_NAMES } from "../domain/types.ts";
 
 /** The router's structured answer. Anything that fails it counts as a router failure. */
 export const routeAnswerSchema = z.object({ route: z.enum(ROUTES), reason: z.string() });

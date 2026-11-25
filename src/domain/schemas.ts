@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ROUTES, ROUTE_SOURCES } from "./types.ts";
 
 export const Severity = z.enum(["low", "medium", "high", "critical"]);
 export type Severity = z.infer<typeof Severity>;
@@ -197,3 +198,73 @@ export type ForgetPreferenceInput = z.infer<typeof ForgetPreferenceInput>;
 /** `created: false` means an existing near-duplicate was returned and nothing new was stored. */
 export const RememberResult = z.object({ memory: Memory, created: z.boolean() });
 export type RememberResult = z.infer<typeof RememberResult>;
+
+/** How a request ended. Mirrors the HTTP error codes, plus "completed" and "iteration_limit" for 200 replies. */
+export const REQUEST_OUTCOMES = [
+  "completed",
+  "iteration_limit",
+  "invalid_body",
+  "unknown_strategy",
+  "conversation_not_found",
+  "run_failed",
+  "model_unavailable",
+  "timeout",
+  "internal",
+] as const;
+export const RequestOutcome = z.enum(REQUEST_OUTCOMES);
+export type RequestOutcome = z.infer<typeof RequestOutcome>;
+
+const RecordCount = z.number().int().nonnegative();
+
+/** Same shape as the HTTP `MetricsSchema`, kept here so the domain never imports from `src/http/`. */
+export const RecordMetrics = z.object({
+  llmCalls: RecordCount,
+  latencyMs: RecordCount,
+  historyMessages: RecordCount,
+  recalledMemories: RecordCount,
+  promptTokens: RecordCount.nullable(),
+  modelUsed: z.string().min(1).nullable(),
+  contextBreakdown: z
+    .object({
+      system: RecordCount,
+      tools: RecordCount,
+      history: RecordCount,
+      memories: RecordCount,
+      message: RecordCount,
+      total: RecordCount,
+    })
+    .refine((b) => b.total === b.system + b.tools + b.history + b.memories + b.message, {
+      message: "total must equal the sum of the sources",
+      path: ["total"],
+    }),
+});
+export type RecordMetrics = z.infer<typeof RecordMetrics>;
+
+/**
+ * The plain object, without the cross-field rule. In zod 4 a `.refine`d object cannot be
+ * `.extend`-ed, so a schema that adds fields (the HTTP `RequestReply` with its trace) extends this
+ * one and re-applies `routeSourceMatchesRoute`.
+ */
+export const RequestRecordObject = z.object({
+  requestId: z.uuid(),
+  conversationId: z.string().nullable(),
+  route: z.enum(ROUTES).nullable(),
+  routeSource: z.enum(ROUTE_SOURCES).nullable(),
+  outcome: RequestOutcome,
+  httpStatus: z.number().int().min(100).max(599),
+  startedAt: z.iso.datetime(),
+  durationMs: z.number().int().nonnegative(),
+  error: z.object({ name: z.string(), message: z.string() }).nullable(),
+  metrics: RecordMetrics.nullable(),
+});
+
+/** `routeSource` is null exactly when `route` is null. */
+export const routeSourceMatchesRoute = (r: { route: unknown; routeSource: unknown }): boolean =>
+  (r.route === null) === (r.routeSource === null);
+export const routeSourceMatchesRouteIssue = {
+  message: "routeSource must be null exactly when route is null",
+  path: ["routeSource"],
+};
+
+export const RequestRecord = RequestRecordObject.refine(routeSourceMatchesRoute, routeSourceMatchesRouteIssue);
+export type RequestRecord = z.infer<typeof RequestRecord>;
