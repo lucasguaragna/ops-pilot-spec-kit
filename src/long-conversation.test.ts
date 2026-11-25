@@ -115,9 +115,7 @@ describe("scripts/long-conversation.sh", { skip: !hasTools && "needs bash, curl,
     assert.equal(lines(run)[0], "turn 1 | promptTokens n/a | history 0 (0 messages)");
   });
 
-  it("prints the error code of a 502 turn and carries on (US3-AS2)", async (t) => {
-    // The server logs the failed run; keep that line out of the test report.
-    t.mock.method(console, "error", () => {});
+  it("prints the error code of a 502 turn and carries on (US3-AS2)", async () => {
     const react = turnByTurn([ok(1000), async () => failed, ok(1000)]);
     const baseUrl = await startServer(settingsFor({ react }));
 

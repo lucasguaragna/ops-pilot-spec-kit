@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { TRACE_EVENT_TYPES, type NodeTraceEvent } from "../domain/types.ts";
 import { createLogger, toLogLine, traceEventFields, type LogEvent } from "./logger.ts";
 
@@ -248,5 +250,31 @@ describe("createLogger", () => {
     assert.deepEqual(lines, [toLogLine(event, AT)]);
     logger.log(event);
     assert.equal(lines.length, 2);
+  });
+});
+
+describe("source rules", () => {
+  const tsFilesUnder = (dir: URL): string[] =>
+    readdirSync(fileURLToPath(dir), { recursive: true })
+      .map(String)
+      .filter((name) => name.endsWith(".ts"));
+
+  const readSource = (dir: URL, name: string): string =>
+    readFileSync(new URL(name, dir), "utf8");
+
+  it("keeps console out of non-test http source", () => {
+    const dir = new URL("../http/", import.meta.url);
+    const offenders = tsFilesUnder(dir)
+      .filter((name) => !name.endsWith(".test.ts"))
+      .filter((name) => /\bconsole\s*[.[]/.test(readSource(dir, name)));
+    assert.deepEqual(offenders, []);
+  });
+
+  it("keeps obs/logger out of the MCP server", () => {
+    // MCP stdout must stay protocol-only, so the MCP code must not log through obs/logger.
+    const dir = new URL("../mcp/", import.meta.url);
+    const pattern = /from\s+["'][^"']*obs\/logger/;
+    const offenders = tsFilesUnder(dir).filter((name) => pattern.test(readSource(dir, name)));
+    assert.deepEqual(offenders, []);
   });
 });

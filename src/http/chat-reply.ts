@@ -4,6 +4,7 @@ import { toRunError } from "../agents/run-outcome.ts";
 import type { ContextBreakdown } from "../context/breakdown.ts";
 import { MODEL_UNAVAILABLE_ERROR_NAME, type ConversationNotFoundError, type UnknownStrategyError } from "../domain/errors.ts";
 import type { NewMessage } from "../domain/schemas.ts";
+import type { LogEvent } from "../obs/logger.ts";
 import type { Metrics, NodeTraceEvent, RunError, RunResult } from "../domain/types.ts";
 // Type-only, so the import cycle with chat-service.ts disappears at run time.
 import type { TimedRun } from "./chat-service.ts";
@@ -183,70 +184,69 @@ export function shouldLearn(userId: string | undefined, outcome: RunOutcome): bo
   return userId !== undefined && outcome.kind === "result" && outcome.result.stopReason === "completed";
 }
 
-export interface LogLine {
-  stream: "log" | "warn" | "error";
-  line: string;
-}
+/** The class name of a thrown value, or undefined when it is not an Error. Never its message. */
+const errorNameOf = (error: unknown): string | undefined => (error instanceof Error ? error.name : undefined);
 
 /**
- * Pure: the log line for one learning step, or undefined when there is nothing to say. A fact the
- * step did not save may hold a secret, so no line ever carries fact text. `timeoutMs` is passed in
- * because the timeout case of `TimedRun` carries no duration.
+ * Pure: the log event for one learning step, or undefined when there is nothing to say. Carries
+ * only contract fields: never fact text, error text, or the user id.
  */
-export function learningLogLine(
-  userId: string,
-  timed: TimedRun<LearningOutcome>,
-  timeoutMs: number,
-): LogLine | undefined {
+export function learningLogEvent(requestId: string, timed: TimedRun<LearningOutcome>, timeoutMs: number): LogEvent | undefined {
   switch (timed.kind) {
     case "timeout":
-      return { stream: "error", line: `Learning timed out after ${timeoutMs} ms for ${userId}` };
+      return { event: "learning_failed", requestId, reason: "timeout", timeoutMs };
     case "thrown": {
-      const { error } = timed;
-      const cause = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-      return { stream: "error", line: `Learning failed for ${userId}: ${cause}` };
+      const errorName = errorNameOf(timed.error);
+      return { event: "learning_failed", requestId, reason: "thrown", ...(errorName !== undefined && { errorName }) };
     }
     case "done": {
       const outcome = timed.value;
       switch (outcome.kind) {
         case "saved":
-          return { stream: "log", line: `Learned [memory ${outcome.memory.id}] for ${userId}` };
+          return { event: "learning_saved", requestId, memoryId: String(outcome.memory.id) };
         case "duplicate":
-          return { stream: "log", line: `Learning already known as [memory ${outcome.memory.id}] for ${userId}` };
+          return { event: "learning_duplicate", requestId, memoryId: String(outcome.memory.id) };
         case "skipped":
           return outcome.reason === "no_learning"
             ? undefined
-            : { stream: "warn", line: `Learning skipped for ${userId}: ${outcome.reason}` };
+            : { event: "learning_skipped", requestId, reason: outcome.reason };
       }
     }
   }
 }
 
 /**
- * Pure: the log line for one summarization step, or undefined when there is nothing to say. Items
- * may hold anything the conversation said, so no line ever carries item text. `timeoutMs` is passed
- * in because a failed step carries no duration.
+ * Pure: the log event for one summarization step, or undefined when there is nothing to say.
+ * Carries only contract fields: never item text or error text.
  */
-export function summaryLogLine(conversationId: string, step: SummarizationStep, timeoutMs: number): LogLine | undefined {
+export function summaryLogEvent(
+  requestId: string,
+  conversationId: string,
+  step: SummarizationStep,
+  timeoutMs: number,
+): LogEvent | undefined {
   switch (step.kind) {
     case "not_due":
       return undefined;
-    case "stored": {
-      const secrets = step.droppedSecrets > 0 ? `, ${step.droppedSecrets} lines dropped as secrets` : "";
-      return { stream: "log", line: `Summarized ${step.absorbed} messages for conversation ${conversationId}${secrets}` };
-    }
+    case "stored":
+      return { event: "summary_stored", requestId, conversationId, absorbed: step.absorbed, droppedSecrets: step.droppedSecrets };
     case "failed":
       switch (step.reason) {
         case "timeout":
-          return { stream: "error", line: `Summary timed out after ${timeoutMs} ms for conversation ${conversationId}` };
+          return { event: "summary_failed", requestId, conversationId, reason: "timeout", timeoutMs };
         case "thrown": {
-          const { error } = step;
-          const cause = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-          return { stream: "error", line: `Summary failed for conversation ${conversationId}: ${cause}` };
+          const errorName = errorNameOf(step.error);
+          return {
+            event: "summary_failed",
+            requestId,
+            conversationId,
+            reason: "thrown",
+            ...(errorName !== undefined && { errorName }),
+          };
         }
         case "empty":
         case "conflict":
-          return { stream: "warn", line: `Summary skipped for conversation ${conversationId}: ${step.reason}` };
+          return { event: "summary_failed", requestId, conversationId, reason: step.reason };
       }
   }
 }

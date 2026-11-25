@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { UserId } from "../domain/schemas.ts";
+import { RequestRecordObject, routeSourceMatchesRoute, routeSourceMatchesRouteIssue, UserId } from "../domain/schemas.ts";
 import { NODE_NAMES, ROUTES } from "../graph/routing.ts";
 
 export const ChatRequest = z.object({
@@ -124,6 +124,17 @@ export const ErrorReply = z.discriminatedUnion("error", [
 ]);
 export type ErrorReply = z.infer<typeof ErrorReply>;
 
+/** The id of one /chat request: it is also the X-Request-Id header of the reply. */
+export const RequestIdField = z.object({ requestId: z.uuid() });
+
+/** A 200 body of POST /chat: the reply plus the request id. */
+export const ChatReplyWithId = ChatReply.extend(RequestIdField.shape);
+export type ChatReplyWithId = z.infer<typeof ChatReplyWithId>;
+
+/** A non-200 body of POST /chat: any error reply plus the request id. */
+export const ChatErrorReply = ErrorReply.and(RequestIdField);
+export type ChatErrorReply = z.infer<typeof ChatErrorReply>;
+
 /** Flattens a ZodError into the issue shape of the 400 reply. Symbol keys become strings. */
 export function toIssues(error: z.ZodError): Issue[] {
   return error.issues.map((issue) => ({
@@ -131,3 +142,17 @@ export function toIssues(error: z.ZodError): Issue[] {
     message: issue.message,
   }));
 }
+
+/** The body of GET /requests/:id: the record plus its trace; each item is a trace event with its position. */
+export const RequestReply = RequestRecordObject.extend({
+  trace: z.array(z.object({ position: z.number().int().nonnegative() }).and(TraceEventSchema)),
+}).refine(routeSourceMatchesRoute, routeSourceMatchesRouteIssue);
+export type RequestReply = z.infer<typeof RequestReply>;
+
+/** The error bodies of GET /requests/:id. They carry no request id: a lookup has no context. */
+export const LookupErrorReply = z.discriminatedUnion("error", [
+  z.object({ error: z.literal("invalid_params"), message: z.string(), issues: z.array(Issue) }),
+  z.object({ error: z.literal("request_not_found"), message: z.string(), requestId: z.string() }),
+  z.object({ error: z.literal("internal"), message: z.string() }),
+]);
+export type LookupErrorReply = z.infer<typeof LookupErrorReply>;

@@ -5,8 +5,15 @@ import type { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import { createRouter, type Router } from "../graph/router.ts";
 import type { MemoryStore } from "../memory/memory-store.ts";
 import type { ConversationStore } from "../store/conversation-store.ts";
+import type { RequestStore } from "../store/request-store.ts";
+import type { Logger } from "../obs/logger.ts";
+import { randomUUID } from "node:crypto";
 import { BackgroundTasks } from "./background-tasks.ts";
 import { postChat } from "./chat-controller.ts";
+import { getRequest } from "./request-controller.ts";
+import { requestContext, requestContextOf } from "./request-context.ts";
+import { recordRequest } from "./request-service.ts";
+import { ChatErrorReply } from "./schemas.ts";
 
 export const DEFAULT_TIMEOUT_MS = 180_000;
 export const DEFAULT_MAX_ITERATIONS = 10;
@@ -23,6 +30,14 @@ export interface AppSettings {
   conversations: ConversationStore;
   /** Required, so production can never fall back to a test double. */
   memories: MemoryStore;
+  /** Required, so production can never fall back to a test double. */
+  requests: RequestStore;
+  /** Required, so production can never run without logs and tests stay silent. */
+  logger: Logger;
+  /** Draws the id of each /chat request. A test seam; production uses randomUUID. */
+  newRequestId?: () => string;
+  /** The current time. A test seam; production uses the system clock. */
+  clock?: () => Date;
   /** Builds the router from the request's model. A test seam: tests plug in a fake router. */
   createRouter?: (model: BaseChatModel) => Router;
   timeoutMs?: number;
@@ -41,6 +56,8 @@ export type ResolvedSettings = Required<AppSettings>;
 export function resolveSettings(settings: AppSettings): ResolvedSettings {
   return {
     createRouter: (model) => createRouter({ model }),
+    newRequestId: randomUUID,
+    clock: () => new Date(),
     timeoutMs: DEFAULT_TIMEOUT_MS,
     maxIterations: DEFAULT_MAX_ITERATIONS,
     background: new BackgroundTasks(),
@@ -51,24 +68,46 @@ export function resolveSettings(settings: AppSettings): ResolvedSettings {
 }
 
 // Last resort: no stack and no error text reach the client (FR-011).
-const internalError: ErrorRequestHandler = (error, _req, res, _next) => {
-  // express.json() marks a body that is not JSON with this type; that is the client's mistake.
-  if (error?.type === "entity.parse.failed") {
-    res.status(400).json({
-      error: "invalid_body",
-      message: "The request body is invalid",
-      issues: [{ path: [], message: "The body is not valid JSON" }],
-    });
-    return;
-  }
-  res.status(500).json({ error: "internal", message: "Internal server error" });
-};
+function internalError(settings: ResolvedSettings): ErrorRequestHandler {
+  return (error, _req, res, _next) => {
+    const context = requestContextOf(res);
+    // Without a context (a route outside /chat) the bodies carry no id.
+    const send = (status: number, body: object, failure?: { name: string; message: string }) => {
+      if (!context) {
+        res.status(status).json(body);
+        return;
+      }
+      const parsed = ChatErrorReply.parse({ ...body, requestId: context.requestId });
+      recordRequest(settings, context, { status, body: parsed }, failure);
+      res.status(status).json(parsed);
+    };
+    // express.json() marks a body that is not JSON with this type; that is the client's mistake.
+    if (error?.type === "entity.parse.failed") {
+      send(400, {
+        error: "invalid_body",
+        message: "The request body is invalid",
+        issues: [{ path: [], message: "The body is not valid JSON" }],
+      });
+      return;
+    }
+    const failure =
+      error instanceof Error
+        ? { name: error.name, message: error.message }
+        : { name: "UnknownThrow", message: String(error) };
+    if (context) {
+      settings.logger.log({ event: "request_failed", requestId: context.requestId, errorName: failure.name });
+    }
+    send(500, { error: "internal", message: "Internal server error" }, failure);
+  };
+}
 
 export function createApp(settings: AppSettings): express.Express {
   const resolved = resolveSettings(settings);
   const app = express();
+  app.use("/chat", requestContext(resolved));
   app.use(express.json());
   app.post("/chat", postChat(resolved));
-  app.use(internalError);
+  app.get("/requests/:id", getRequest(resolved));
+  app.use(internalError(resolved));
   return app;
 }

@@ -3,9 +3,11 @@ import type { StrategyRegistry } from "../agents/index.ts";
 import type { ReasoningStrategy, RouteDecision, RunOptions, RunResult } from "../domain/types.ts";
 import type { Router } from "../graph/router.ts";
 import { createApp, type AppSettings } from "../http/server.ts";
+import { silentLogger } from "./capture-logger.ts";
 import { FakeConversationStore } from "./fake-conversation-store.ts";
 import { FakeEmbedder } from "./fake-embedder.ts";
 import { FakeMemoryStore } from "./fake-memory-store.ts";
+import { FakeRequestStore } from "./fake-request-store.ts";
 import { NO_LEARNING } from "./learning-turns.ts";
 import { ScriptedChatModel } from "./scripted-chat-model.ts";
 
@@ -92,6 +94,8 @@ export function settingsFor(
     createDependencies: () => ({ model: new ScriptedChatModel([NO_LEARNING]), tools: [] }),
     conversations: new FakeConversationStore(),
     memories: new FakeMemoryStore({ embedder: new FakeEmbedder() }),
+    requests: new FakeRequestStore(),
+    logger: silentLogger,
     ...extra,
   };
 }
@@ -102,5 +106,25 @@ export async function postChat(baseUrl: string, body: unknown): Promise<{ status
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+  return { status: response.status, json: await response.json() };
+}
+
+/** Posts to /chat and also returns the response headers. A string body is sent as-is (e.g. invalid JSON). */
+export async function postChatRaw(
+  baseUrl: string,
+  body: unknown | string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; headers: Headers; json: any }> {
+  const response = await fetch(`${baseUrl}/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+  return { status: response.status, headers: response.headers, json: await response.json() };
+}
+
+/** Looks up a stored request with GET /requests/:id. */
+export async function getRequest(baseUrl: string, id: string): Promise<{ status: number; json: any }> {
+  const response = await fetch(`${baseUrl}/requests/${id}`);
   return { status: response.status, json: await response.json() };
 }

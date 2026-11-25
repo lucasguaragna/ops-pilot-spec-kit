@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ChatReply, ChatRequest, ErrorReply, MetricsSchema, toIssues } from "./schemas.ts";
+import { ChatErrorReply, ChatReply, ChatReplyWithId, ChatRequest, ErrorReply, LookupErrorReply, MetricsSchema, RequestReply, toIssues } from "./schemas.ts";
 
 const breakdown = { system: 100, tools: 200, history: 250, memories: 0, message: 10, total: 560 };
 
@@ -294,5 +294,103 @@ describe("reply schemas: model fallback", () => {
   it("rejects a model_unavailable reply without conversationId", () => {
     const { conversationId: _omitted, ...without } = unavailable;
     assert.equal(ErrorReply.safeParse(without).success, false);
+  });
+});
+
+describe("reply schemas: requestId", () => {
+  const requestId = "0b6f3c2e-5d4a-4f7e-8a1b-2c3d4e5f6a7b";
+  const id = "3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10";
+  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: null, modelUsed: null, contextBreakdown: breakdown };
+  const reply = { conversationId: id, answer: "ok", stopReason: "completed", trace: [], metrics };
+  const runError = { name: "Error", message: "m" };
+  const errors: Record<string, unknown>[] = [
+    { error: "invalid_body", message: "m", issues: [{ path: ["message"], message: "Required" }] },
+    { error: "unknown_strategy", message: "m", strategy: "nope", knownStrategies: ["react", "plan-execute"] },
+    { error: "run_failed", message: "m", runError, conversationId: id },
+    { error: "model_unavailable", message: "m", runError, conversationId: id },
+    { error: "timeout", message: "m", timeoutMs: 5, conversationId: id },
+    { error: "conversation_not_found", message: "m", conversationId: id },
+    { error: "internal", message: "m" },
+  ];
+
+  it("ChatReplyWithId accepts a valid 200 body plus a UUID requestId", () => {
+    assert.ok(ChatReplyWithId.safeParse({ ...reply, requestId }).success);
+  });
+
+  it("ChatReplyWithId rejects a 200 body without requestId", () => {
+    assert.equal(ChatReplyWithId.safeParse(reply).success, false);
+  });
+
+  it("ChatReplyWithId rejects a non-UUID requestId", () => {
+    assert.equal(ChatReplyWithId.safeParse({ ...reply, requestId: "abc" }).success, false);
+  });
+
+  for (const body of errors) {
+    it(`ChatErrorReply accepts the ${String(body.error)} error body plus a UUID requestId`, () => {
+      assert.ok(ErrorReply.safeParse(body).success, "fixture must be a valid ErrorReply");
+      assert.ok(ChatErrorReply.safeParse({ ...body, requestId }).success);
+    });
+  }
+
+  it("ChatErrorReply rejects every error body without requestId", () => {
+    for (const body of errors) {
+      assert.equal(ChatErrorReply.safeParse(body).success, false, `accepted ${String(body.error)} without requestId`);
+    }
+  });
+
+  it("ChatErrorReply rejects a non-UUID requestId", () => {
+    assert.equal(ChatErrorReply.safeParse({ ...errors[6], requestId: "abc" }).success, false);
+  });
+});
+
+describe("RequestReply and LookupErrorReply", () => {
+  const record = {
+    requestId: "6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90",
+    conversationId: "c1",
+    route: "react",
+    routeSource: "router",
+    outcome: "completed",
+    httpStatus: 200,
+    startedAt: "2026-11-25T19:20:01.123Z",
+    durationMs: 10,
+    error: null,
+    metrics: null,
+    trace: [
+      { position: 0, node: "router", type: "route", route: "react", reason: "r", source: "router" },
+      { position: 1, node: "response", type: "answer", content: "ok" },
+    ],
+  };
+
+  it("RequestReply accepts a record with positioned trace events", () => {
+    assert.ok(RequestReply.safeParse(record).success);
+  });
+
+  it("RequestReply accepts an empty trace with a null route", () => {
+    assert.ok(RequestReply.safeParse({ ...record, trace: [], route: null, routeSource: null }).success);
+  });
+
+  it("RequestReply rejects a trace event without a position", () => {
+    const { position: _position, ...event } = record.trace[1]!;
+    assert.equal(RequestReply.safeParse({ ...record, trace: [event] }).success, false);
+  });
+
+  it("RequestReply rejects a trace event that is not a TraceEventSchema event", () => {
+    assert.equal(RequestReply.safeParse({ ...record, trace: [{ position: 0, node: "react", type: "bogus" }] }).success, false);
+  });
+
+  it("RequestReply rejects a route without a routeSource", () => {
+    assert.equal(RequestReply.safeParse({ ...record, routeSource: null }).success, false);
+  });
+
+  it("LookupErrorReply accepts the three error bodies", () => {
+    assert.ok(LookupErrorReply.safeParse({ error: "invalid_params", message: "m", issues: [{ path: ["id"], message: "x" }] }).success);
+    assert.ok(LookupErrorReply.safeParse({ error: "request_not_found", message: "m", requestId: record.requestId }).success);
+    assert.ok(LookupErrorReply.safeParse({ error: "internal", message: "m" }).success);
+  });
+
+  it("LookupErrorReply rejects a missing field and an unknown error", () => {
+    assert.equal(LookupErrorReply.safeParse({ error: "invalid_params", message: "m" }).success, false);
+    assert.equal(LookupErrorReply.safeParse({ error: "request_not_found", message: "m" }).success, false);
+    assert.equal(LookupErrorReply.safeParse({ error: "timeout", message: "m" }).success, false);
   });
 });

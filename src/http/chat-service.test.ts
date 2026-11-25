@@ -6,6 +6,8 @@ import { after, describe, it } from "node:test";
 import { ConversationNotFoundError, EmbeddingError, UnknownStrategyError } from "../domain/errors.ts";
 import type { NewMessage } from "../domain/schemas.ts";
 import type { ReasoningStrategy, RunResult } from "../domain/types.ts";
+import { captureLogger, silentLogger } from "../testing/capture-logger.ts";
+import { FakeRequestStore } from "../testing/fake-request-store.ts";
 import { FakeConversationStore } from "../testing/fake-conversation-store.ts";
 import { composeInput, historyBlock } from "../agents/history.ts";
 import { renderSummary, summaryMessages } from "../agents/history-summarizer.ts";
@@ -104,9 +106,13 @@ function serviceSettings(strategy: ReasoningStrategy, conversations: FakeConvers
     createDependencies: () => ({ model: new ScriptedChatModel([NO_LEARNING]), tools: [] }),
     conversations,
     memories: new FakeMemoryStore({ embedder: new FakeEmbedder() }),
+    requests: new FakeRequestStore(),
+    logger: silentLogger,
     ...extra,
   });
 }
+
+const CONTEXT = { requestId: "00000000-0000-4000-8000-000000000000" };
 
 const request = (message: string, conversationId?: string): ChatRequest => ({
   message,
@@ -126,7 +132,7 @@ describe("runChat: conversation", () => {
     const store = new FakeConversationStore();
     const strategy = recordingStrategy(async () => completed("hello"));
 
-    const outcome = await runChat(serviceSettings(strategy, store), request("hi"));
+    const outcome = await runChat(serviceSettings(strategy, store), request("hi"), CONTEXT);
 
     assert.equal(outcome.conversation.historyMessages, 0);
     assert.deepEqual(
@@ -147,7 +153,7 @@ describe("runChat: conversation", () => {
     ]);
     const strategy = recordingStrategy(async () => completed("done"));
 
-    const outcome = await runChat(serviceSettings(strategy, store), request("open an incident for the worst one", id));
+    const outcome = await runChat(serviceSettings(strategy, store), request("open an incident for the worst one", id), CONTEXT);
 
     assert.deepEqual(outcome.conversation, { id, historyMessages: 2 });
     const input = strategy.inputs[0] ?? "";
@@ -169,7 +175,7 @@ describe("runChat: conversation", () => {
     );
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    const outcome = await runChat(serviceSettings(strategy, store), request("next", id));
+    const outcome = await runChat(serviceSettings(strategy, store), request("next", id), CONTEXT);
 
     const input = strategy.inputs[0] ?? "";
     assert.equal(outcome.conversation.historyMessages, 14);
@@ -181,7 +187,7 @@ describe("runChat: conversation", () => {
   it("uses every message when there are fewer than the limit", async () => {
     const store = new FakeConversationStore();
     const id = seed(store, Array.from({ length: 5 }, (_, index) => ({ role: "user" as const, content: `m${index}` })));
-    const outcome = await runChat(serviceSettings(recordingStrategy(async () => completed("ok")), store), request("next", id));
+    const outcome = await runChat(serviceSettings(recordingStrategy(async () => completed("ok")), store), request("next", id), CONTEXT);
     assert.equal(outcome.conversation.historyMessages, 5);
   });
 
@@ -214,7 +220,7 @@ describe("runChat: conversation", () => {
   for (const [label, run, extra] of unsaved) {
     it(`saves nothing for ${label}, but still names the new conversation`, async () => {
       const store = new FakeConversationStore();
-      const outcome = await runChat(serviceSettings(recordingStrategy(run), store, extra), request("hi"));
+      const outcome = await runChat(serviceSettings(recordingStrategy(run), store, extra), request("hi"), CONTEXT);
       assert.equal(outcome.conversation.historyMessages, 0);
       assert.deepEqual(store.lastMessages(outcome.conversation.id, 12), []);
     });
@@ -231,7 +237,7 @@ describe("runChat: conversation", () => {
     }
     const settings = serviceSettings(recordingStrategy(async () => completed("ok")), new CountingStore());
 
-    await assert.rejects(runChat(settings, { ...request("hi"), strategy: "nope" }), UnknownStrategyError);
+    await assert.rejects(runChat(settings, { ...request("hi"), strategy: "nope" }, CONTEXT), UnknownStrategyError);
     assert.deepEqual(created, []);
   });
 
@@ -239,7 +245,7 @@ describe("runChat: conversation", () => {
     const strategy = recordingStrategy(async () => completed("ok"));
     const settings = serviceSettings(strategy, new FakeConversationStore());
 
-    await assert.rejects(runChat(settings, request("hi", "missing")), (error: unknown) => {
+    await assert.rejects(runChat(settings, request("hi", "missing"), CONTEXT), (error: unknown) => {
       return error instanceof ConversationNotFoundError && error.conversationId === "missing";
     });
     assert.deepEqual(strategy.inputs, []);
@@ -263,7 +269,7 @@ describe("runChat: summary in context", () => {
     store.saveSummary(id, SUMMARY_TEXT, 0, 8);
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    const outcome = await runChat(serviceSettings(strategy, store), request("next", id));
+    const outcome = await runChat(serviceSettings(strategy, store), request("next", id), CONTEXT);
 
     const rendered = renderSummary(SUMMARY_TEXT);
     assert.equal(strategy.inputs[0], rendered + historyBlock(messages.slice(8)) + "next");
@@ -277,7 +283,7 @@ describe("runChat: summary in context", () => {
     const id = seed(store, messages);
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    await runChat(serviceSettings(strategy, store), request("next", id));
+    await runChat(serviceSettings(strategy, store), request("next", id), CONTEXT);
 
     assert.equal(strategy.inputs[0], composeInput(messages, "next"));
   });
@@ -288,7 +294,7 @@ describe("runChat: summary in context", () => {
     const id = seed(store, messages);
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    const outcome = await runChat(serviceSettings(strategy, store), request("next", id));
+    const outcome = await runChat(serviceSettings(strategy, store), request("next", id), CONTEXT);
 
     assert.equal(outcome.conversation.historyMessages, 14);
     assert.equal(strategy.inputs[0], composeInput(messages, "next"));
@@ -306,7 +312,7 @@ describe("runChat: summary in context", () => {
     store.saveSummary(id, SUMMARY_TEXT, 0, 8);
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    await runChat(serviceSettings(strategy, store, { memories }), { ...request(QUERY, id), userId: "oncall-a" });
+    await runChat(serviceSettings(strategy, store, { memories }), { ...request(QUERY, id), userId: "oncall-a" }, CONTEXT);
 
     const expected =
       memoryBlock([{ id: 1, fact: FACT }]) + renderSummary(SUMMARY_TEXT) + historyBlock(messages.slice(8)) + QUERY;
@@ -362,6 +368,8 @@ describe("runChat: summarization", () => {
       createDependencies: () => ({ model, tools: [] }),
       conversations: store,
       memories: new FakeMemoryStore({ embedder: new FakeEmbedder() }),
+      requests: new FakeRequestStore(),
+      logger: silentLogger,
       ...extra,
     });
     return { settings, model, prompts, store, strategy: strategy as ReasoningStrategy & { inputs: string[] } };
@@ -373,7 +381,7 @@ describe("runChat: summarization", () => {
     const callsAfter: number[] = [];
     let id: string | undefined;
     for (let n = 1; n <= count; n++) {
-      const outcome = await runChat(settings, request(`q${n}`, id));
+      const outcome = await runChat(settings, request(`q${n}`, id), CONTEXT);
       id = outcome.conversation.id;
       outcomes.push(outcome);
       callsAfter.push(model.calls);
@@ -411,7 +419,7 @@ describe("runChat: summarization", () => {
     let id: string | undefined;
     const seen: { covered: number | undefined; summary: string | undefined }[] = [];
     for (let n = 1; n <= 17; n++) {
-      id = (await runChat(settings, request(`q${n}`, id))).conversation.id;
+      id = (await runChat(settings, request(`q${n}`, id), CONTEXT)).conversation.id;
       if (n === 9 || n === 13 || n === 17) {
         const stored = store.summaryOf(id);
         seen.push({ covered: stored?.coveredMessages, summary: stored?.summary });
@@ -438,7 +446,7 @@ describe("runChat: summarization", () => {
     const id = seed(store, earlier(7));
     const { settings, model } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store });
 
-    await runChat(settings, request("q8", id));
+    await runChat(settings, request("q8", id), CONTEXT);
 
     assert.equal(model.calls, 0);
     assert.equal(store.summaryOf(id), undefined);
@@ -476,7 +484,7 @@ describe("runChat: summarization", () => {
       const id = seed(store, earlier(8));
       const { settings, model } = summarizing([hangingTurn()], { conversations: store, summaryTimeoutMs: 20 });
 
-      const outcome = await runChat(settings, request("q9", id));
+      const outcome = await runChat(settings, request("q9", id), CONTEXT);
 
       assert.ok(outcome.kind === "result" && outcome.result.stopReason === "completed");
       assert.equal(model.calls, 1);
@@ -490,7 +498,7 @@ describe("runChat: summarization", () => {
       const id = seed(store, earlier(8));
       const { settings } = summarizing([summaryTurn("  \n ")], { conversations: store });
 
-      const outcome = await runChat(settings, request("q9", id));
+      const outcome = await runChat(settings, request("q9", id), CONTEXT);
 
       assert.equal(store.summaryOf(id), undefined);
       assert.equal(outcome.conversation.historyMessages, 14);
@@ -504,7 +512,7 @@ describe("runChat: summarization", () => {
         { conversations: store },
       );
 
-      await runChat(settings, request("q9", id));
+      await runChat(settings, request("q9", id), CONTEXT);
 
       assert.equal(store.summaryOf(id), undefined);
     });
@@ -520,7 +528,7 @@ describe("runChat: summarization", () => {
       FakeConversationStore.prototype.saveSummary.call(store, id, SUMMARY_1, 0, 8);
       const { settings, strategy } = summarizing([summaryTurn(SUMMARY_3)], { conversations: store });
 
-      await runChat(settings, request("q13", id));
+      await runChat(settings, request("q13", id), CONTEXT);
 
       const input = strategy.inputs[0] ?? "";
       assert.ok(input.startsWith(renderSummary(SUMMARY_1)));
@@ -537,7 +545,7 @@ describe("runChat: summarization", () => {
       const id = seed(store, earlier(8));
       const { settings } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store });
 
-      const outcome = await runChat(settings, request("q9", id));
+      const outcome = await runChat(settings, request("q9", id), CONTEXT);
 
       assert.equal(outcome.kind, "result");
     });
@@ -548,7 +556,7 @@ describe("runChat: summarization", () => {
       const memories = new FakeMemoryStore({ embedder: new FakeEmbedder({}, { failing: true }) });
       const { settings, model } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store, memories });
 
-      await assert.rejects(runChat(settings, { ...request("q9", id), userId: "oncall-a" }), EmbeddingError);
+      await assert.rejects(runChat(settings, { ...request("q9", id), userId: "oncall-a" }, CONTEXT), EmbeddingError);
       assert.equal(model.calls, 0);
     });
   });
@@ -569,14 +577,14 @@ describe("runChat: summarization", () => {
       const strategy = recordingStrategy(async () => (failing ? errorResult() : completed("ok")));
       const { settings } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store }, strategy);
 
-      const first = await runChat(settings, request("q9", id));
+      const first = await runChat(settings, request("q9", id), CONTEXT);
 
       assert.ok(first.kind === "result" && first.result.stopReason === "error");
       assert.equal(first.kind === "result" ? first.result.trace[0]?.type : undefined, "summarize");
       assert.equal(store.summaryOf(id)?.coveredMessages, 8);
 
       failing = false;
-      await runChat(settings, request("q9 again", id));
+      await runChat(settings, request("q9 again", id), CONTEXT);
       assert.ok((strategy.inputs[1] ?? "").startsWith(renderSummary(SUMMARY_1)));
     });
 
@@ -586,7 +594,7 @@ describe("runChat: summarization", () => {
       const strategy = recordingStrategy(() => new Promise<RunResult>(() => {}));
       const { settings } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store, timeoutMs: 20 }, strategy);
 
-      const outcome = await runChat(settings, request("q9", id));
+      const outcome = await runChat(settings, request("q9", id), CONTEXT);
 
       assert.equal(outcome.kind, "timeout");
       assert.equal(store.summaryOf(id)?.coveredMessages, 8);
@@ -611,7 +619,7 @@ describe("runChat: summarization", () => {
       const id = seed(store, earlier(8));
       const { settings } = summarizing([summaryTurn(SUMMARY_1, 120)], { conversations: store });
 
-      const outcome = await runChat(settings, request("q9", id));
+      const outcome = await runChat(settings, request("q9", id), CONTEXT);
 
       assert.ok(outcome.kind === "result");
       assert.equal(outcome.result.metrics.llmCalls, 1 + 1);
@@ -623,7 +631,7 @@ describe("runChat: summarization", () => {
       const id = seed(store, earlier(8));
       const { settings } = summarizing([summaryTurn("", 50)], { conversations: store });
 
-      const outcome = await runChat(settings, request("q9", id));
+      const outcome = await runChat(settings, request("q9", id), CONTEXT);
 
       assert.ok(outcome.kind === "result");
       assert.equal(outcome.result.metrics.llmCalls, 1 + 1);
@@ -632,47 +640,49 @@ describe("runChat: summarization", () => {
   });
 
   describe("log lines", () => {
-    it("writes one log line for the request that summarized, with no item text", async (t) => {
-      const log = t.mock.method(console, "log", () => {});
-      const warn = t.mock.method(console, "warn", () => {});
-      const error = t.mock.method(console, "error", () => {});
+    it("writes one log event for the request that summarized, with no item text", async () => {
+      const { logger, events } = captureLogger();
       const store = new FakeConversationStore();
       const id = seed(store, earlier(8));
-      const { settings } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store });
+      const { settings } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store, logger });
 
-      await runChat(settings, request("q9", id));
+      await runChat(settings, request("q9", id), CONTEXT);
 
-      assert.equal(log.mock.callCount(), 1);
-      assert.match(String(log.mock.calls[0]?.arguments[0]), new RegExp(`^Summarized 8 messages for conversation ${id}$`));
-      assert.equal(warn.mock.callCount() + error.mock.callCount(), 0);
-      assert.doesNotMatch(String(log.mock.calls[0]?.arguments[0]), /payments|INC-001/);
+      assert.deepEqual(
+        events().filter((event) => String(event.event).startsWith("summary_")),
+        [{ at: "2026-01-01T00:00:00.000Z", level: "info", event: "summary_stored", requestId: CONTEXT.requestId, conversationId: id, absorbed: 8, droppedSecrets: 0 }],
+      );
+      assert.doesNotMatch(JSON.stringify(events()), /payments|INC-001/);
     });
 
-    it("writes one error line for a failed summarization", async (t) => {
-      const log = t.mock.method(console, "log", () => {});
-      const error = t.mock.method(console, "error", () => {});
+    it("writes one failed event for a failed summarization", async () => {
+      const { logger, events } = captureLogger();
       const store = new FakeConversationStore();
       const id = seed(store, earlier(8));
-      const { settings } = summarizing([new Error("provider down")], { conversations: store });
+      const { settings } = summarizing([new Error("provider down")], { conversations: store, logger });
 
-      await runChat(settings, request("q9", id));
+      await runChat(settings, request("q9", id), CONTEXT);
 
-      assert.equal(log.mock.callCount(), 0);
-      assert.equal(error.mock.callCount(), 1);
-      assert.equal(String(error.mock.calls[0]?.arguments[0]), `Summary failed for conversation ${id}: Error: provider down`);
+      const logged = events();
+      assert.equal(logged.filter((event) => event.event === "summary_stored").length, 0);
+      const failed = logged.filter((event) => event.event === "summary_failed");
+      assert.equal(failed.length, 1);
+      assert.equal(failed[0]?.requestId, CONTEXT.requestId);
+      assert.equal(failed[0]?.conversationId, id);
+      assert.equal(failed[0]?.reason, "thrown");
+      assert.equal(failed[0]?.errorName, "Error");
+      assert.doesNotMatch(JSON.stringify(logged), /provider down/);
     });
 
-    it("writes nothing below the threshold", async (t) => {
-      const log = t.mock.method(console, "log", () => {});
-      const warn = t.mock.method(console, "warn", () => {});
-      const error = t.mock.method(console, "error", () => {});
+    it("writes no summary event below the threshold", async () => {
+      const { logger, events } = captureLogger();
       const store = new FakeConversationStore();
       const id = seed(store, earlier(4));
-      const { settings } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store });
+      const { settings } = summarizing([summaryTurn(SUMMARY_1)], { conversations: store, logger });
 
-      await runChat(settings, request("q5", id));
+      await runChat(settings, request("q5", id), CONTEXT);
 
-      assert.equal(log.mock.callCount() + warn.mock.callCount() + error.mock.callCount(), 0);
+      assert.deepEqual(events().filter((event) => String(event.event).startsWith("summary_")), []);
     });
   });
 
@@ -690,14 +700,14 @@ describe("runChat: summarization", () => {
       const first = new SqliteConversationStore(path);
       const id = seed(first as unknown as FakeConversationStore, earlier(8));
       const run = summarizing([summaryTurn(SUMMARY_1)], { conversations: first as unknown as FakeConversationStore });
-      await runChat(run.settings, request("q9", id));
+      await runChat(run.settings, request("q9", id), CONTEXT);
       assert.equal(run.model.calls, 1);
       first.close();
 
       const second = new SqliteConversationStore(path);
       try {
         const again = summarizing([summaryTurn(SUMMARY_2)], { conversations: second as unknown as FakeConversationStore });
-        await runChat(again.settings, request("q10", id));
+        await runChat(again.settings, request("q10", id), CONTEXT);
         assert.equal(again.model.calls, 0);
         assert.ok((again.strategy.inputs[0] ?? "").startsWith(renderSummary(SUMMARY_1)));
       } finally {
@@ -727,7 +737,7 @@ describe("runChat: memory", () => {
     const { store } = await seededMemories();
     const strategy = recordingStrategy(async () => completed("page payments"));
 
-    const outcome = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY, "oncall-a"));
+    const outcome = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY, "oncall-a"), CONTEXT);
 
     assert.equal(outcome.recalledMemories, 1);
     assert.equal(strategy.inputs[0], composeMemoryInput([{ id: 1, fact: FACT }], QUERY));
@@ -738,7 +748,7 @@ describe("runChat: memory", () => {
     const before = embedder.calls.length;
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    const outcome = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY));
+    const outcome = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY), CONTEXT);
 
     assert.equal(outcome.recalledMemories, 0);
     assert.equal(strategy.inputs[0], QUERY);
@@ -748,7 +758,7 @@ describe("runChat: memory", () => {
   it("recalls nothing for another user", async () => {
     const { store } = await seededMemories();
     const strategy = recordingStrategy(async () => completed("ok"));
-    const outcome = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY, "oncall-b"));
+    const outcome = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY, "oncall-b"), CONTEXT);
     assert.equal(outcome.recalledMemories, 0);
     assert.equal(strategy.inputs[0], QUERY);
   });
@@ -758,7 +768,7 @@ describe("runChat: memory", () => {
     const before = embedder.calls.length;
     const settings = serviceSettings(recordingStrategy(async () => completed("ok")), new FakeConversationStore(), { memories: store });
 
-    await assert.rejects(runChat(settings, { ...withUser(QUERY, "oncall-a"), conversationId: "missing" }), ConversationNotFoundError);
+    await assert.rejects(runChat(settings, { ...withUser(QUERY, "oncall-a"), conversationId: "missing" }, CONTEXT), ConversationNotFoundError);
     assert.equal(embedder.calls.length, before);
   });
 
@@ -774,7 +784,7 @@ describe("runChat: memory", () => {
     }
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    await assert.rejects(runChat(serviceSettings(strategy, new CountingStore(), { memories: store }), withUser(QUERY, "oncall-a")), EmbeddingError);
+    await assert.rejects(runChat(serviceSettings(strategy, new CountingStore(), { memories: store }), withUser(QUERY, "oncall-a"), CONTEXT), EmbeddingError);
     assert.deepEqual(created, []);
     assert.deepEqual(strategy.inputs, []);
   });
@@ -785,7 +795,7 @@ describe("runChat: memory", () => {
       await store.remember("oncall-a", FACT);
       return completed("ok");
     });
-    await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY, "oncall-a"));
+    await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories: store }), withUser(QUERY, "oncall-a"), CONTEXT);
     assert.equal(strategy.inputs[0], composeMemoryInput([{ id: 1, fact: FACT }], QUERY));
   });
 });
@@ -803,7 +813,7 @@ describe("runChat: memory tools", () => {
       },
       memories: new FakeMemoryStore({ embedder: new FakeEmbedder({ hi: unitVector({ 0: 1 }) }) }),
     });
-    await runChat(settings, { ...request("hi"), ...(userId === undefined ? {} : { userId }) });
+    await runChat(settings, { ...request("hi"), ...(userId === undefined ? {} : { userId }) }, CONTEXT);
     return seen;
   }
 
@@ -889,35 +899,36 @@ describe("runChat: learning step", () => {
   const facts = async (memories: FakeMemoryStore) =>
     (await memories.recall(USER, LATER)).map((memory) => memory.fact);
 
-  it("saves the fact after the step settles and logs it", async (t) => {
-    const log = t.mock.method(console, "log", () => {});
-    const { settings, background, memories } = learningSettings([learns]);
+  it("saves the fact after the step settles and logs it", async () => {
+    const { logger, events } = captureLogger();
+    const { settings, background, memories } = learningSettings([learns], { extra: { logger } });
 
-    await runChat(settings, withUser(MESSAGE, USER));
+    await runChat(settings, withUser(MESSAGE, USER), CONTEXT);
     await background.settled();
 
     assert.deepEqual(await facts(memories), [FACT]);
-    assert.deepEqual(log.mock.calls.map((call) => call.arguments[0]), [`Learned [memory 1] for ${USER}`]);
+    assert.deepEqual(
+      events().filter((event) => String(event.event).startsWith("learning_")),
+      [{ at: "2026-01-01T00:00:00.000Z", level: "info", event: "learning_saved", requestId: CONTEXT.requestId, memoryId: "1" }],
+    );
   });
 
-  it("recalls the learned fact in a later conversation (SC-001)", async (t) => {
-    t.mock.method(console, "log", () => {});
+  it("recalls the learned fact in a later conversation (SC-001)", async () => {
     const { settings, background, strategy } = learningSettings([learns]);
-    await runChat(settings, withUser(MESSAGE, USER));
+    await runChat(settings, withUser(MESSAGE, USER), CONTEXT);
     await background.settled();
 
-    const later = await runChat(settings, withUser(LATER, USER));
+    const later = await runChat(settings, withUser(LATER, USER), CONTEXT);
 
     assert.equal(later.recalledMemories, 1);
     assert.match(strategy.inputs[1]!, new RegExp(FACT));
   });
 
-  it("returns the reply while the step is still pending (SC-003)", async (t) => {
-    t.mock.method(console, "log", () => {});
+  it("returns the reply while the step is still pending (SC-003)", async () => {
     const memories = new GatedMemoryStore({ embedder: embedder() });
     const { settings, background } = learningSettings([learns], { memories });
 
-    const outcome = await runChat(settings, withUser(MESSAGE, USER));
+    const outcome = await runChat(settings, withUser(MESSAGE, USER), CONTEXT);
 
     assert.equal(outcome.kind, "result");
     assert.equal(background.pending, 1);
@@ -928,13 +939,12 @@ describe("runChat: learning step", () => {
     assert.deepEqual(await facts(memories), [FACT]);
   });
 
-  it("leaves the reply and metrics as they are without the step (FR-007)", async (t) => {
-    t.mock.method(console, "log", () => {});
+  it("leaves the reply and metrics as they are without the step (FR-007)", async () => {
     const learning = learningSettings([learns]);
     const quiet = learningSettings([NO_LEARNING]);
 
-    const withStep = await runChat(learning.settings, withUser(MESSAGE, USER));
-    const without = await runChat(quiet.settings, withUser(MESSAGE, USER));
+    const withStep = await runChat(learning.settings, withUser(MESSAGE, USER), CONTEXT);
+    const without = await runChat(quiet.settings, withUser(MESSAGE, USER), CONTEXT);
     await Promise.all([learning.background.settled(), quiet.background.settled()]);
 
     assert.deepEqual(comparable(withStep), comparable(without));
@@ -942,7 +952,7 @@ describe("runChat: learning step", () => {
 
   it("runs no step without a userId", async () => {
     const { settings, background, models } = learningSettings([learns]);
-    await runChat(settings, withUser(MESSAGE));
+    await runChat(settings, withUser(MESSAGE), CONTEXT);
     assert.equal(background.pending, 0);
     assert.equal(models[0]!.calls, 0);
   });
@@ -965,54 +975,60 @@ describe("runChat: learning step", () => {
   for (const [label, run, extra] of unfinished) {
     it(`runs no step for ${label}`, async () => {
       const { settings, background, models } = learningSettings([learns], { run, extra });
-      await runChat(settings, withUser(MESSAGE, USER));
+      await runChat(settings, withUser(MESSAGE, USER), CONTEXT);
       assert.equal(background.pending, 0);
       assert.equal(models[0]!.calls, 0);
     });
   }
 
-  it("logs a failing step and leaves the outcome and history unchanged (FR-008)", async (t) => {
-    const errors = t.mock.method(console, "error", () => {});
-    const failing = learningSettings([new Error("provider down")]);
+  it("logs a failing step and leaves the outcome and history unchanged (FR-008)", async () => {
+    const { logger, events } = captureLogger();
+    const failing = learningSettings([new Error("provider down")], { extra: { logger } });
     const quiet = learningSettings([NO_LEARNING]);
 
-    const outcome = await runChat(failing.settings, withUser(MESSAGE, USER));
-    const expected = await runChat(quiet.settings, withUser(MESSAGE, USER));
+    const outcome = await runChat(failing.settings, withUser(MESSAGE, USER), CONTEXT);
+    const expected = await runChat(quiet.settings, withUser(MESSAGE, USER), CONTEXT);
     await Promise.all([failing.background.settled(), quiet.background.settled()]);
 
     assert.deepEqual(comparable(outcome), comparable(expected));
-    assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [
-      `Learning failed for ${USER}: Error: provider down`,
-    ]);
+    assert.deepEqual(
+      events().filter((event) => String(event.event).startsWith("learning_")),
+      [{ at: "2026-01-01T00:00:00.000Z", level: "error", event: "learning_failed", requestId: CONTEXT.requestId, reason: "thrown", errorName: "Error" }],
+    );
+    assert.doesNotMatch(JSON.stringify(events()), /provider down/);
     assert.deepEqual(await facts(failing.memories), []);
     assert.equal(failing.conversations.lastMessages(outcome.conversation.id, 12).length, 2);
   });
 
-  it("warns about a secret without ever logging it", async (t) => {
-    const streams = (["log", "warn", "error"] as const).map((name) => t.mock.method(console, name, () => {}));
-    const { settings, background, memories } = learningSettings([
-      learningTurn({ hasLearning: true, fact: "The engineer's staging DB password is hunter2" }),
-    ]);
+  it("logs a skipped secret without ever logging it", async () => {
+    const { logger, events } = captureLogger();
+    const { settings, background, memories } = learningSettings(
+      [learningTurn({ hasLearning: true, fact: "The engineer's staging DB password is hunter2" })],
+      { extra: { logger } },
+    );
 
-    await runChat(settings, withUser(MESSAGE, USER));
+    await runChat(settings, withUser(MESSAGE, USER), CONTEXT);
     await background.settled();
 
-    const [, warn] = streams;
-    assert.deepEqual(warn!.mock.calls.map((call) => call.arguments[0]), [`Learning skipped for ${USER}: secret`]);
-    for (const stream of streams) {
-      for (const call of stream.mock.calls) assert.doesNotMatch(call.arguments.map(String).join(" "), /hunter2/);
-    }
+    assert.deepEqual(
+      events().filter((event) => String(event.event).startsWith("learning_")),
+      [{ at: "2026-01-01T00:00:00.000Z", level: "info", event: "learning_skipped", requestId: CONTEXT.requestId, reason: "secret" }],
+    );
+    assert.doesNotMatch(JSON.stringify(events()), /hunter2/);
     assert.deepEqual(await facts(memories), []);
   });
 
-  it("logs a step that times out and stores nothing", async (t) => {
-    const errors = t.mock.method(console, "error", () => {});
-    const { settings, background, memories } = learningSettings([hangingTurn()], { extra: { learningTimeoutMs: 1 } });
+  it("logs a step that times out and stores nothing", async () => {
+    const { logger, events } = captureLogger();
+    const { settings, background, memories } = learningSettings([hangingTurn()], { extra: { learningTimeoutMs: 1, logger } });
 
-    await runChat(settings, withUser(MESSAGE, USER));
+    await runChat(settings, withUser(MESSAGE, USER), CONTEXT);
     await background.settled();
 
-    assert.deepEqual(errors.mock.calls.map((call) => call.arguments[0]), [`Learning timed out after 1 ms for ${USER}`]);
+    assert.deepEqual(
+      events().filter((event) => String(event.event).startsWith("learning_")),
+      [{ at: "2026-01-01T00:00:00.000Z", level: "error", event: "learning_failed", requestId: CONTEXT.requestId, reason: "timeout", timeoutMs: 1 }],
+    );
     assert.deepEqual(await facts(memories), []);
   });
 });
@@ -1027,7 +1043,7 @@ describe("runChat: context breakdown", () => {
       createDependencies: () => ({ model, tools }),
     });
 
-    const { context } = await runChat(settings, request(MESSAGE));
+    const { context } = await runChat(settings, request(MESSAGE), CONTEXT);
 
     const system = createReactStrategy({ model, tools }).systemPrompt ?? "";
     assert.ok(system.length > 0);
@@ -1046,8 +1062,8 @@ describe("runChat: context breakdown", () => {
     const withPrompt = { ...recordingStrategy(async () => completed("ok")), systemPrompt: "x".repeat(400) };
     const without = recordingStrategy(async () => completed("ok"));
 
-    const first = await runChat(serviceSettings(withPrompt, new FakeConversationStore()), request("hi"));
-    const second = await runChat(serviceSettings(without, new FakeConversationStore()), request("hi"));
+    const first = await runChat(serviceSettings(withPrompt, new FakeConversationStore()), request("hi"), CONTEXT);
+    const second = await runChat(serviceSettings(without, new FakeConversationStore()), request("hi"), CONTEXT);
 
     assert.equal(first.context.system, 100);
     assert.equal(second.context.system, 0);
@@ -1066,7 +1082,7 @@ describe("runChat: context breakdown", () => {
     const id = seed(store, earlier);
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    const outcome = await runChat(serviceSettings(strategy, store), request("thanks", id));
+    const outcome = await runChat(serviceSettings(strategy, store), request("thanks", id), CONTEXT);
 
     assert.equal(outcome.conversation.historyMessages, 6);
     assert.equal(outcome.context.history, estimateTokens(historyBlock(earlier)));
@@ -1090,8 +1106,8 @@ describe("runChat: context breakdown", () => {
     const withUser = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories }), {
       ...request(QUERY),
       userId: "oncall-a",
-    });
-    const anonymous = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories }), request(QUERY));
+    }, CONTEXT);
+    const anonymous = await runChat(serviceSettings(strategy, new FakeConversationStore(), { memories }), request(QUERY), CONTEXT);
 
     assert.equal(withUser.recalledMemories, 3);
     const recalled = await memories.recall("oncall-a", QUERY);
@@ -1116,7 +1132,7 @@ describe("runChat: context breakdown", () => {
     const id = seed(store, earlier);
     const strategy = recordingStrategy(async () => completed("ok"));
 
-    await runChat(serviceSettings(strategy, store, { memories }), { ...request(QUERY, id), userId: "oncall-a" });
+    await runChat(serviceSettings(strategy, store, { memories }), { ...request(QUERY, id), userId: "oncall-a" }, CONTEXT);
 
     const recalled = await memories.recall("oncall-a", QUERY);
     assert.equal(strategy.inputs[0], memoryBlock(recalled) + historyBlock(earlier) + QUERY);
@@ -1129,10 +1145,10 @@ describe("runChat: context breakdown", () => {
     const hung = recordingStrategy(() => new Promise<RunResult>(() => {}));
     const model = new ScriptedChatModel([textTurn("x")]);
 
-    const first = await runChat(serviceSettings(thrown, new FakeConversationStore()), request("hi"));
+    const first = await runChat(serviceSettings(thrown, new FakeConversationStore()), request("hi"), CONTEXT);
     const second = await runChat(
       serviceSettings(hung, new FakeConversationStore(), { timeoutMs: 20, createDependencies: () => ({ model, tools: [] }) }),
-      request("hi"),
+      request("hi"), CONTEXT,
     );
 
     assert.equal(first.kind, "thrown");

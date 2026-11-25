@@ -4,6 +4,7 @@ import { FakeConversationStore } from "../testing/fake-conversation-store.ts";
 import { FakeEmbedder, scoredAgainst, unitVector } from "../testing/fake-embedder.ts";
 import { FakeMemoryStore } from "../testing/fake-memory-store.ts";
 import { learningTurn } from "../testing/learning-turns.ts";
+import { captureLogger } from "../testing/capture-logger.ts";
 import { BackgroundTasks } from "./background-tasks.ts";
 import { ScriptedChatModel, textTurn, toolCallTurn } from "../testing/scripted-chat-model.ts";
 import { NO_LEARNING } from "../testing/learning-turns.ts";
@@ -21,6 +22,12 @@ import {
 } from "../testing/test-server.ts";
 
 after(closeServers);
+
+/** The id differs per request; its own tests pin it. Every other field must still match. */
+function withoutRequestId(body: any): any {
+  const { requestId: _requestId, ...rest } = body;
+  return rest;
+}
 
 describe("POST /chat: successful runs", () => {
   it("runs react by default and replies 200 with answer, trace, and metrics", async () => {
@@ -315,7 +322,7 @@ describe("POST /chat: run failures", () => {
     const { status, json } = await postChat(baseUrl, validBody);
 
     assert.equal(status, 504);
-    assert.deepEqual(json, {
+    assert.deepEqual(withoutRequestId(json), {
       error: "timeout",
       message: "The run did not finish within 50 ms",
       timeoutMs: 50,
@@ -368,7 +375,7 @@ describe("POST /chat: conversations", () => {
     const { status, json } = await postChat(baseUrl, { ...validBody, conversationId: unknownId });
 
     assert.equal(status, 404);
-    assert.deepEqual(json, {
+    assert.deepEqual(withoutRequestId(json), {
       error: "conversation_not_found",
       message: `Conversation not found: ${unknownId}`,
       conversationId: unknownId,
@@ -459,8 +466,7 @@ describe("POST /chat: memory", () => {
     assert.match(react.calls[0]!.input, /\[memory 1\] The payments team owns the checkout service/);
   });
 
-  it("answers with the same body shape and learns the fact in the background (SC-006)", async (t) => {
-    t.mock.method(console, "log", () => {});
+  it("answers with the same body shape and learns the fact in the background (SC-006)", async () => {
     const LEARNED = "The engineer is on the payments team";
     const memories = new FakeMemoryStore({
       embedder: new FakeEmbedder({ [QUERY]: unitVector({ 0: 1 }), [LEARNED]: scoredAgainst(0, 0.6) }),
@@ -485,7 +491,7 @@ describe("POST /chat: memory", () => {
     await background.settled();
 
     assert.equal(status, 200);
-    assert.deepEqual(Object.keys(json).sort(), ["answer", "conversationId", "metrics", "stopReason", "trace"]);
+    assert.deepEqual(Object.keys(json).sort(), ["answer", "conversationId", "metrics", "requestId", "stopReason", "trace"]);
     const { contextBreakdown, ...counts } = json.metrics;
     assert.deepEqual(counts, {
       llmCalls: 2,
@@ -511,18 +517,21 @@ describe("POST /chat: memory", () => {
     assert.equal(json.error, "invalid_body");
   });
 
-  it("answers 500 internal and logs the cause when recall fails", async (t) => {
-    const logged = t.mock.method(console, "error", () => {});
+  it("answers 500 internal and logs the cause when recall fails", async () => {
+    const { logger, events } = captureLogger();
     const memories = new FakeMemoryStore({ embedder: new FakeEmbedder({}, { failing: true }) });
     const react = fakeStrategy("react", completed("ok"));
-    const baseUrl = await startServer(settingsFor({ react }, { memories }));
+    const baseUrl = await startServer(settingsFor({ react }, { memories, logger }));
 
     const { status, json } = await postChat(baseUrl, { message: QUERY, reflect: false, userId: "oncall-a" });
 
     assert.equal(status, 500);
-    assert.deepEqual(json, { error: "internal", message: "Internal server error" });
+    assert.deepEqual(withoutRequestId(json), { error: "internal", message: "Internal server error" });
     assert.deepEqual(react.calls, []);
-    assert.match(String(logged.mock.calls[0]?.arguments[0]), /^Memory recall failed: Embedding failed: /);
+    const failed = events().filter((event) => event.event === "request_failed");
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0]?.requestId, json.requestId);
+    assert.equal(failed[0]?.errorName, "EmbeddingError");
   });
 });
 

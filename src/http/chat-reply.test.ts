@@ -8,10 +8,10 @@ import { ConversationNotFoundError } from "../domain/errors.ts";
 import {
   conversationNotFoundReply,
   failureOf,
-  learningLogLine,
+  learningLogEvent,
   messagesToSave,
   shouldLearn,
-  summaryLogLine,
+  summaryLogEvent,
   toHttpReply,
   unknownStrategyReply,
   type ChatOutcome,
@@ -265,51 +265,64 @@ describe("shouldLearn", () => {
   }
 });
 
-describe("learningLogLine", () => {
+describe("learningLogEvent", () => {
   const FACT = "The engineer's DB password is hunter2";
+  const MARKER = "ERRTEXT-7f3a";
   const memory = { id: 7, userId: "u1", fact: FACT, createdAt: "2026-11-24T00:00:00.000Z" };
   const done = (value: LearningOutcome) => ({ kind: "done" as const, value });
 
   const cases = [
-    ["saved", done({ kind: "saved", memory }), { stream: "log", line: "Learned [memory 7] for u1" }],
-    ["duplicate", done({ kind: "duplicate", memory }), { stream: "log", line: "Learning already known as [memory 7] for u1" }],
-    ["skipped: secret", done({ kind: "skipped", reason: "secret" }), { stream: "warn", line: "Learning skipped for u1: secret" }],
+    ["saved", done({ kind: "saved", memory }), { event: "learning_saved", requestId: "r1", memoryId: "7" }],
+    ["duplicate", done({ kind: "duplicate", memory }), { event: "learning_duplicate", requestId: "r1", memoryId: "7" }],
+    ["skipped: secret", done({ kind: "skipped", reason: "secret" }), { event: "learning_skipped", requestId: "r1", reason: "secret" }],
     [
       "skipped: invalid_fact",
       done({ kind: "skipped", reason: "invalid_fact" }),
-      { stream: "warn", line: "Learning skipped for u1: invalid_fact" },
+      { event: "learning_skipped", requestId: "r1", reason: "invalid_fact" },
     ],
     ["skipped: no_learning", done({ kind: "skipped", reason: "no_learning" }), undefined],
     [
       "thrown",
-      { kind: "thrown", error: new Error("provider down") },
-      { stream: "error", line: "Learning failed for u1: Error: provider down" },
+      { kind: "thrown", error: new TypeError(MARKER) },
+      { event: "learning_failed", requestId: "r1", reason: "thrown", errorName: "TypeError" },
     ],
-    ["thrown, not an Error", { kind: "thrown", error: "boom" }, { stream: "error", line: "Learning failed for u1: boom" }],
-    ["timeout", { kind: "timeout" }, { stream: "error", line: "Learning timed out after 30000 ms for u1" }],
+    ["thrown, not an Error", { kind: "thrown", error: MARKER }, { event: "learning_failed", requestId: "r1", reason: "thrown" }],
+    ["timeout", { kind: "timeout" }, { event: "learning_failed", requestId: "r1", reason: "timeout", timeoutMs: 30_000 }],
   ] as const;
 
   for (const [label, timed, expected] of cases) {
     it(`maps ${label}`, () => {
-      assert.deepEqual(learningLogLine("u1", timed, 30_000), expected);
+      assert.deepEqual(learningLogEvent("r1", timed, 30_000), expected);
     });
   }
 
-  it("prints the timeout it was given", () => {
-    assert.deepEqual(learningLogLine("u1", { kind: "timeout" }, 1), {
-      stream: "error",
-      line: "Learning timed out after 1 ms for u1",
+  it("gives undefined for no_learning", () => {
+    assert.equal(learningLogEvent("r1", done({ kind: "skipped", reason: "no_learning" }), 1), undefined);
+  });
+
+  it("carries the timeout it was given", () => {
+    assert.deepEqual(learningLogEvent("r1", { kind: "timeout" }, 1), {
+      event: "learning_failed",
+      requestId: "r1",
+      reason: "timeout",
+      timeoutMs: 1,
     });
   });
 
-  it("never prints the fact text", () => {
+  it("never carries fact text, error text, userId, or a message field", () => {
     for (const [, timed] of cases) {
-      assert.doesNotMatch(learningLogLine("u1", timed, 30_000)?.line ?? "", /hunter2|password/);
+      const event = learningLogEvent("r1", timed, 30_000);
+      if (event === undefined) continue;
+      const json = JSON.stringify(event);
+      assert.doesNotMatch(json, /hunter2|password|u1|ERRTEXT/);
+      assert.equal("message" in event, false);
+      assert.equal("userId" in event, false);
     }
   });
 });
 
-describe("summaryLogLine", () => {
+describe("summaryLogEvent", () => {
+  const MARKER = "ERRTEXT-7f3a";
   const ITEM = "- The staging DB password is hunter2";
   const storedStep = (droppedSecrets: number): SummarizationStep => ({
     kind: "stored",
@@ -322,51 +335,56 @@ describe("summaryLogLine", () => {
     switches: [],
     modelUsed: null,
   });
+  const failed = { llmCalls: 1, promptTokens: null, switches: [], modelUsed: null };
 
   const cases: [string, SummarizationStep, unknown][] = [
-    ["stored", storedStep(0), { stream: "log", line: "Summarized 8 messages for conversation c1" }],
+    ["stored", storedStep(0), { event: "summary_stored", requestId: "r1", conversationId: "c1", absorbed: 8, droppedSecrets: 0 }],
     [
       "stored with secrets dropped",
       storedStep(2),
-      { stream: "log", line: "Summarized 8 messages for conversation c1, 2 lines dropped as secrets" },
+      { event: "summary_stored", requestId: "r1", conversationId: "c1", absorbed: 8, droppedSecrets: 2 },
     ],
     [
       "timeout",
-      { kind: "failed", reason: "timeout", llmCalls: 1, promptTokens: null, switches: [], modelUsed: null },
-      { stream: "error", line: "Summary timed out after 30000 ms for conversation c1" },
+      { kind: "failed", reason: "timeout", ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "timeout", timeoutMs: 30_000 },
     ],
     [
       "thrown",
-      { kind: "failed", reason: "thrown", error: new Error("boom"), llmCalls: 2, promptTokens: null, switches: [], modelUsed: null },
-      { stream: "error", line: "Summary failed for conversation c1: Error: boom" },
+      { kind: "failed", reason: "thrown", error: new RangeError(MARKER), ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "thrown", errorName: "RangeError" },
     ],
     [
       "thrown, not an Error",
-      { kind: "failed", reason: "thrown", error: "boom", llmCalls: 2, promptTokens: null, switches: [], modelUsed: null },
-      { stream: "error", line: "Summary failed for conversation c1: boom" },
+      { kind: "failed", reason: "thrown", error: MARKER, ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "thrown" },
     ],
     [
       "empty",
-      { kind: "failed", reason: "empty", llmCalls: 1, promptTokens: null, switches: [], modelUsed: null },
-      { stream: "warn", line: "Summary skipped for conversation c1: empty" },
+      { kind: "failed", reason: "empty", ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "empty" },
     ],
     [
       "conflict",
-      { kind: "failed", reason: "conflict", llmCalls: 1, promptTokens: null, switches: [], modelUsed: null },
-      { stream: "warn", line: "Summary skipped for conversation c1: conflict" },
+      { kind: "failed", reason: "conflict", ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "conflict" },
     ],
     ["not due", { kind: "not_due" }, undefined],
   ];
 
   for (const [label, step, expected] of cases) {
     it(`maps ${label}`, () => {
-      assert.deepEqual(summaryLogLine("c1", step, 30_000), expected);
+      assert.deepEqual(summaryLogEvent("r1", "c1", step, 30_000), expected);
     });
   }
 
-  it("never prints an item's text", () => {
+  it("never carries item text, error text, or a message field", () => {
     for (const [, step] of cases) {
-      assert.doesNotMatch(summaryLogLine("c1", step, 30_000)?.line ?? "", /hunter2|password/);
+      const event = summaryLogEvent("r1", "c1", step, 30_000);
+      if (event === undefined) continue;
+      assert.doesNotMatch(JSON.stringify(event), /hunter2|password|ERRTEXT/);
+      assert.equal("message" in event, false);
+      assert.equal("userId" in event, false);
     }
   });
 });

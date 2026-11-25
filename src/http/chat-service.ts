@@ -12,10 +12,10 @@ import { runProductionGraph, type ProductionGraphResult } from "../graph/product
 import { requestedRoute } from "../graph/routing.ts";
 import type { StrategyDependencies } from "../agents/react.ts";
 import {
-  learningLogLine,
+  learningLogEvent,
   messagesToSave,
   shouldLearn,
-  summaryLogLine,
+  summaryLogEvent,
   type ChatOutcome,
   type RunOutcome,
   type SummarizationStep,
@@ -70,10 +70,10 @@ async function runGraphTimed(
   }
 }
 
-/** Writes the learning step's line to the matching console stream; nothing for a quiet outcome. */
-function logLearning(userId: string, timed: TimedRun<LearningOutcome>, timeoutMs: number): void {
-  const logLine = learningLogLine(userId, timed, timeoutMs);
-  if (logLine) console[logLine.stream](logLine.line);
+/** Writes the learning step's log event; nothing for a quiet outcome. */
+function logLearning(settings: ResolvedSettings, requestId: string, timed: TimedRun<LearningOutcome>, timeoutMs: number): void {
+  const event = learningLogEvent(requestId, timed, timeoutMs);
+  if (event) settings.logger.log(event);
 }
 
 /**
@@ -145,7 +145,11 @@ async function summarize(
  * an unknown id, then EmbeddingError when recall fails. All three come before a new conversation is
  * created, so none of them leaves an empty conversation behind.
  */
-export async function runChat(settings: ResolvedSettings, request: ChatRequest): Promise<ChatOutcome> {
+export async function runChat(
+  settings: ResolvedSettings,
+  request: ChatRequest,
+  context: { requestId: string },
+): Promise<ChatOutcome> {
   const override = requestedRoute(request);
   const { conversations, memories } = settings;
   const { userId } = request;
@@ -185,8 +189,8 @@ export async function runChat(settings: ResolvedSettings, request: ChatRequest):
       request.conversationId !== undefined && plan.toSummarize.length > 0
         ? await summarize(settings, dependencies.model, request.conversationId, previous, plan.toSummarize)
         : { kind: "not_due" };
-    const logLine = summaryLogLine(request.conversationId ?? "", step, settings.summaryTimeoutMs);
-    if (logLine) console[logLine.stream](logLine.line);
+    const event = summaryLogEvent(context.requestId, request.conversationId ?? "", step, settings.summaryTimeoutMs);
+    if (event) settings.logger.log(event);
     return step;
   };
   // After a failed or skipped summarization the previous summary stands, and the uncovered messages
@@ -220,13 +224,13 @@ export async function runChat(settings: ResolvedSettings, request: ChatRequest):
     const { learningTimeoutMs } = settings;
     settings.background.track(
       runWithTimeout((signal) => reflector.learn(userId, request.message, signal), learningTimeoutMs).then((timed) =>
-        logLearning(userId, timed, learningTimeoutMs),
+        logLearning(settings, context.requestId, timed, learningTimeoutMs),
       ),
     );
   }
 
   // The five texts the agent starts with, as it receives them: measuring them adds no model call.
-  const context = contextBreakdown({
+  const breakdown = contextBreakdown({
     system: strategyFor(graph?.decision.route ?? override ?? "react").systemPrompt ?? "",
     tools: toolDefinitionsText(tools),
     history: historyBlock(history, summaryText),
@@ -238,6 +242,6 @@ export async function runChat(settings: ResolvedSettings, request: ChatRequest):
     ...outcome,
     conversation: { id: conversationId, historyMessages: history.length },
     recalledMemories: recalled.length,
-    context,
+    context: breakdown,
   };
 }

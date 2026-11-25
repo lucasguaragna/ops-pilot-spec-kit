@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, describe, it, mock } from "node:test";
+import { after, describe, it } from "node:test";
 import { tool } from "@langchain/core/tools";
 import { z } from "zod";
 import { strategyFactories } from "../agents/index.ts";
@@ -11,6 +11,7 @@ import { ScriptedChatModel, textTurn, toolCallTurn, type ScriptedTurn } from "..
 import { FakeConversationStore } from "../testing/fake-conversation-store.ts";
 import { hangingTurn } from "../testing/scripted-chat-model.ts";
 import { closeServers, completed, fakeStrategy, postChat, settingsFor, startServer } from "../testing/test-server.ts";
+import { captureLogger } from "../testing/capture-logger.ts";
 import { BackgroundTasks } from "./background-tasks.ts";
 import { ChatReply, ErrorReply } from "./schemas.ts";
 
@@ -128,9 +129,9 @@ describe("POST /chat: no model can answer", () => {
 
   it("replies 503 model_unavailable with the partial trace, and saves nothing (US3)", async () => {
     const conversations = new FakeConversationStore();
-    const errors = mock.method(console, "error", () => {});
-    try {
-      const { baseUrl, background } = await serve([leaking()], [leaking()], { conversations });
+    const { logger, events } = captureLogger();
+    {
+      const { baseUrl, background } = await serve([leaking()], [leaking()], { conversations, logger });
 
       const { status, json } = await postChat(baseUrl, firstQuestion);
       await background.settled();
@@ -149,11 +150,13 @@ describe("POST /chat: no model can answer", () => {
       assert.equal(conversations.lastMessages(json.conversationId, 10).length, 0);
 
       // FR-008, FR-013, SC-005: neither the key nor the provider's text reaches the body or the log.
-      const logged = errors.mock.calls.map((call) => call.arguments.join(" ")).join("\n");
-      assert.match(logged, /ModelUnavailableError.*RateLimitError/);
-      for (const text of [JSON.stringify(json), logged]) assert.doesNotMatch(text, new RegExp(`${PROVIDER_TEXT}|${SECRET_KEY}`));
-    } finally {
-      errors.mock.restore();
+      const logged = events();
+      const failed = logged.filter((event) => event.event === "run_failed");
+      assert.equal(failed.length, 1);
+      assert.equal(failed[0]?.requestId, json.requestId);
+      assert.equal(failed[0]?.errorName, "ModelUnavailableError");
+      assert.equal(failed[0]?.cause, "RateLimitError");
+      for (const text of [JSON.stringify(json), JSON.stringify(logged)]) assert.doesNotMatch(text, new RegExp(`${PROVIDER_TEXT}|${SECRET_KEY}`));
     }
   });
 
@@ -173,15 +176,10 @@ describe("POST /chat: no model can answer", () => {
       answer: null,
       error: { name: "StoreOpenError", message: "Cannot open database" },
     } as never);
-    const errors = mock.method(console, "error", () => {});
-    try {
-      const baseUrl = await startServer(settingsFor({ react: failing }));
-      const { status, json } = await postChat(baseUrl, firstQuestion);
-      assert.equal(status, 502);
-      assert.equal(json.error, "run_failed");
-    } finally {
-      errors.mock.restore();
-    }
+    const baseUrl = await startServer(settingsFor({ react: failing }));
+    const { status, json } = await postChat(baseUrl, firstQuestion);
+    assert.equal(status, 502);
+    assert.equal(json.error, "run_failed");
   });
 
   it("keeps 504 and starts no fallback when the request times out on the primary", async () => {
