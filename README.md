@@ -147,6 +147,13 @@ incidents persist between runs. Opening the store only adds missing seed rows. `
 the destructive reset: it deletes every incident and restores the seeded records. Tests use
 `:memory:` or temporary directories and never touch `data/`.
 
+The request trace adds two tables to the same `OPSPILOT_DB` file, created on startup:
+
+- `requests`: one row per `/chat` request, with its outcome, HTTP status, route, metrics, and the full error message.
+- `trace_events`: that request's trace, one row per event, keyed by `position`.
+
+Rows are never updated or deleted.
+
 ### arena
 
 `arena` takes the request as text or through `--input`:
@@ -227,6 +234,57 @@ curl -s localhost:3000/chat -H 'content-type: application/json' \
 Only a run that finishes with an answer is saved, so a failed or timed-out request leaves the
 history as it was and can be retried. Conversations live in the file at `OPSPILOT_DB` and survive a
 restart. The 502 and 504 replies also carry `conversationId`.
+
+### Request trace
+
+Every `/chat` reply carries the request id in the `X-Request-Id` response header and in the
+`requestId` body field, whatever its status. A client-sent `X-Request-Id` is ignored.
+
+`GET /requests/:id` returns the stored record for that id, with its trace ordered by `position`.
+Every `/chat` request is stored, including failed ones:
+
+```json
+{
+  "requestId": "6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90",
+  "conversationId": "0b7d…",
+  "route": "react",
+  "routeSource": "router",
+  "outcome": "completed",
+  "httpStatus": 200,
+  "startedAt": "2026-11-25T19:20:01.123Z",
+  "durationMs": 2310,
+  "error": null,
+  "metrics": { "llmCalls": 3, "latencyMs": 2280, "promptTokens": 1840, … },
+  "trace": [
+    { "position": 0, "node": "router", "type": "route", "route": "react", "reason": "…", "source": "router" },
+    { "position": 1, "node": "react", "type": "action", "tool": "list_alerts", "args": { "status": "firing" } },
+    …
+  ]
+}
+```
+
+- A malformed id gives 400: `{ "error": "invalid_params", "message": "The request id is invalid", "issues": [ … ] }`.
+- An unknown id gives 404: `{ "error": "request_not_found", "message": "Request not found: 6f1c…", "requestId": "6f1c…" }`.
+
+### JSON logs
+
+The HTTP app writes one JSON object per line to stdout. Every line has `at`, `level` (`info` or
+`error`), and `event`. The lines of a `/chat` request also carry its `requestId`. The events are:
+
+- `request_started`, `trace_event`, `request_finished`: the request, with one `trace_event` per trace event.
+- `run_failed`, `request_failed`, `request_store_failed`: failures.
+- `summary_stored`, `summary_failed`: history summaries.
+- `learning_saved`, `learning_duplicate`, `learning_skipped`, `learning_failed`: saved facts.
+
+An example `request_finished` line:
+
+```json
+{"at":"2026-11-25T19:20:03.415Z","level":"info","event":"request_finished","requestId":"6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90","conversationId":"0b7d…","outcome":"completed","httpStatus":200,"durationMs":2310,"route":"react","routeSource":"router","llmCalls":3,"promptTokens":1840,"modelUsed":"openai/gpt-4o-mini","traceEvents":4}
+```
+
+Log lines hold metadata only: names, ids, counts, timings, and statuses. They never hold message
+text, answers, tool args or results, error messages, or user ids. The full error message is stored
+only in the `requests` table, and `GET /requests/:id` returns it in `error`.
 
 ### Model fallback
 
