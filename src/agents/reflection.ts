@@ -1,7 +1,7 @@
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import { HumanMessage, SystemMessage } from "@langchain/core/messages";
 import { z } from "zod";
-import { addPromptTokens } from "../context/tokens.ts";
+import { addCompletionTokens, addPromptTokens } from "../context/tokens.ts";
 import type { ReasoningStrategy, RunResult, TraceEvent } from "../domain/types.ts";
 import { fallbackEvents, LlmCallCounter } from "./llm-counter.ts";
 import { toRunError } from "./run-outcome.ts";
@@ -143,12 +143,14 @@ export function withReflection(strategy: ReasoningStrategy, options: ReflectionO
       let trace: TraceEvent[] = [];
       let baseCalls = 0;
       let basePromptTokens: number | null = null;
+      let baseCompletionTokens: number | null = null;
       // The model of the newest finished call: the inner strategy's, then the critic's or the rewrite's.
       let modelUsed: string | null = null;
       const metrics = () => ({
         llmCalls: baseCalls + counter.count,
         latencyMs: Date.now() - started,
         promptTokens: addPromptTokens(basePromptTokens, counter.promptTokens),
+        completionTokens: addCompletionTokens(baseCompletionTokens, counter.completionTokens),
         modelUsed,
       });
 
@@ -158,6 +160,7 @@ export function withReflection(strategy: ReasoningStrategy, options: ReflectionO
           trace = [...trace, ...attempt.trace];
           baseCalls += attempt.metrics.llmCalls;
           basePromptTokens = addPromptTokens(basePromptTokens, attempt.metrics.promptTokens);
+          baseCompletionTokens = addCompletionTokens(baseCompletionTokens, attempt.metrics.completionTokens);
           modelUsed = attempt.metrics.modelUsed ?? modelUsed;
           if (attempt.stopReason !== "completed") return { ...attempt, trace, metrics: metrics() };
 
@@ -201,7 +204,7 @@ export function withReflection(strategy: ReasoningStrategy, options: ReflectionO
               stopReason: "completed",
               answer: reply.text,
               trace: [...fallbackEvents(counter.takeSwitches()), { type: "answer", content: reply.text }],
-              metrics: { llmCalls: 0, latencyMs: 0, promptTokens: null, modelUsed: null },
+              metrics: { llmCalls: 0, latencyMs: 0, promptTokens: null, completionTokens: null, modelUsed: null },
             };
           }
         }

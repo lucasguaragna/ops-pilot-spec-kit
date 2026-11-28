@@ -21,7 +21,7 @@ import {
 import { ChatReply, ErrorReply } from "./schemas.ts";
 import type { LearningOutcome } from "../agents/learning-reflector.ts";
 
-const metrics = { llmCalls: 2, latencyMs: 10, promptTokens: null, modelUsed: null };
+const metrics = { llmCalls: 2, latencyMs: 10, promptTokens: null, completionTokens: null, modelUsed: null };
 const trace: RunResult["trace"] = [{ type: "answer", content: "done", node: "response" }];
 const conversation = { id: "conv-1", historyMessages: 4 };
 const context = { system: 100, tools: 200, history: 250, memories: 30, message: 10, total: 590 };
@@ -87,7 +87,7 @@ describe("toHttpReply: promptTokens", () => {
       stopReason: "completed",
       answer: "done",
       trace,
-      metrics: { ...metrics, promptTokens: 360 },
+      metrics: { ...metrics, promptTokens: 360, completionTokens: null },
     };
     const reply = toHttpReply(chat({ kind: "result", result }));
     assert.equal(reply.status, 200);
@@ -101,7 +101,7 @@ describe("toHttpReply: promptTokens", () => {
       answer: null,
       error: { name: "Error", message: "Provider returned 503" },
       trace,
-      metrics: { ...metrics, promptTokens: 250 },
+      metrics: { ...metrics, promptTokens: 250, completionTokens: null },
     };
     const reply = toHttpReply(chat({ kind: "result", result }));
     assert.equal(reply.status, 502);
@@ -331,11 +331,11 @@ describe("summaryLogEvent", () => {
     absorbed: 8,
     droppedSecrets,
     llmCalls: 1,
-    promptTokens: null,
+    promptTokens: null, completionTokens: null,
     switches: [],
     modelUsed: null,
   });
-  const failed = { llmCalls: 1, promptTokens: null, switches: [], modelUsed: null };
+  const failed = { llmCalls: 1, promptTokens: null, completionTokens: null, switches: [], modelUsed: null };
 
   const cases: [string, SummarizationStep, unknown][] = [
     ["stored", storedStep(0), { event: "summary_stored", requestId: "r1", conversationId: "c1", absorbed: 8, droppedSecrets: 0 }],

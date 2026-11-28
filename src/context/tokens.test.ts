@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { AIMessage } from "@langchain/core/messages";
 import type { LLMResult } from "@langchain/core/outputs";
-import { addPromptTokens, estimateTokens, promptTokensOf } from "./tokens.ts";
+import { addCompletionTokens, addPromptTokens, completionTokensOf, estimateTokens, promptTokensOf } from "./tokens.ts";
 
 /** An LLMResult whose generations carry one chat message each, with the given usage metadata. */
 function resultWith(...usages: (Record<string, number> | undefined)[]): LLMResult {
@@ -87,5 +87,35 @@ describe("addPromptTokens", () => {
 
   it("adds a reported value to the total", () => {
     assert.equal(addPromptTokens(100, 50), 150);
+  });
+});
+
+describe("completionTokensOf", () => {
+  it("reads the output tokens a generation reported", () => {
+    assert.equal(completionTokensOf(resultWith(usage(120))), 5);
+  });
+
+  it("sums the generations that reported", () => {
+    assert.equal(completionTokensOf(resultWith(usage(1), usage(2))), 10);
+  });
+
+  it("is undefined when no generation reported usage", () => {
+    assert.equal(completionTokensOf(resultWith(undefined)), undefined);
+    assert.equal(completionTokensOf({ generations: [] }), undefined);
+  });
+
+  it("counts only a non-negative integer, and keeps 0 as 0", () => {
+    for (const bad of [-1, 1.5, Number.NaN]) {
+      assert.equal(completionTokensOf(resultWith({ input_tokens: 0, output_tokens: bad, total_tokens: 0 })), undefined);
+    }
+    assert.equal(completionTokensOf(resultWith({ input_tokens: 3, output_tokens: 0, total_tokens: 3 })), 0);
+  });
+});
+
+describe("addCompletionTokens", () => {
+  it("stays null until something is reported, then adds", () => {
+    assert.equal(addCompletionTokens(null, undefined), null);
+    assert.equal(addCompletionTokens(null, 0), 0);
+    assert.equal(addCompletionTokens(7, 3), 10);
   });
 });

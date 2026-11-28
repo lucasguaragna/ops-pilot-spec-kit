@@ -34,6 +34,7 @@ export type SummarizationStep =
       droppedSecrets: number;
       llmCalls: number;
       promptTokens: number | null;
+      completionTokens: number | null;
       /** The step's calls that went to the fallback model, for the trace. */
       switches: Switch[];
       /** The model that answered the step's last call; null when none did. */
@@ -46,6 +47,7 @@ export type SummarizationStep =
       error?: unknown;
       llmCalls: number;
       promptTokens: number | null;
+      completionTokens: number | null;
       switches: Switch[];
       modelUsed: string | null;
     }

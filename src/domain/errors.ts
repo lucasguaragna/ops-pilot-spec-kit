@@ -119,3 +119,14 @@ export class RequestNotFoundError extends Error {
     this.name = "RequestNotFoundError";
   }
 }
+
+/**
+ * The `since` of a stats request is not a whole number followed by m, h, or d. Not a DomainError:
+ * the model never sees it. Translated to a 400 at the HTTP edge.
+ */
+export class InvalidSinceError extends Error {
+  constructor(readonly since: string) {
+    super("since must be a whole number followed by m, h, or d, for example 24h");
+    this.name = "InvalidSinceError";
+  }
+}

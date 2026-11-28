@@ -84,6 +84,8 @@ tags:
     description: Talk to the on-call agent.
   - name: Requests
     description: Read the record and trace of a past chat request.
+  - name: Stats
+    description: Usage summary of the stored chat requests.
 
 paths:
   /chat:
@@ -188,6 +190,7 @@ paths:
                       historyMessages: 0
                       recalledMemories: 0
                       promptTokens: 1210
+                      completionTokens: 151
                       modelUsed: openai/gpt-4o-mini
                       contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 }
                 reflected:
@@ -224,6 +227,7 @@ paths:
                       historyMessages: 2
                       recalledMemories: 0
                       promptTokens: 6920
+                      completionTokens: 865
                       modelUsed: openai/gpt-4o-mini
                       contextBreakdown: { system: 210, tools: 380, history: 40, memories: 0, message: 9, total: 639 }
                 iterationLimit:
@@ -244,6 +248,7 @@ paths:
                       historyMessages: 4
                       recalledMemories: 0
                       promptTokens: 9800
+                      completionTokens: 1225
                       modelUsed: openai/gpt-4o-mini
                       contextBreakdown: { system: 210, tools: 380, history: 80, memories: 0, message: 9, total: 679 }
         '400':
@@ -375,6 +380,7 @@ paths:
                       historyMessages: 0
                       recalledMemories: 0
                       promptTokens: null
+                      completionTokens: null
                       modelUsed: null
                       contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 }
                 thrown:
@@ -479,6 +485,7 @@ paths:
                   historyMessages: 0
                   recalledMemories: 0
                   promptTokens: 1840
+                  completionTokens: 230
                   modelUsed: openai/gpt-4o-mini
                   contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 }
                 trace:
@@ -525,6 +532,95 @@ paths:
                 error: request_not_found
                 message: 'Request not found: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90'
                 requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
+        '500':
+          description: Unexpected server error. The details are in the server log.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalError'
+              example:
+                error: internal
+                message: Internal server error
+
+  /stats:
+    get:
+      tags: [Stats]
+      operationId: getStats
+      summary: Summarize the stored chat requests of a recent window
+      description: |
+        Returns, for the requests that started in the last `since`: how many there were, how many
+        failed, their tokens, their estimated cost in USD, and the p50 and p95 of their duration.
+        The same numbers are split by route and by model. A request with no route or no model is
+        grouped under `unknown`, so each split adds up to `overall`.
+
+        A model whose name ends in `:free` costs 0. A paid model with no known price adds nothing
+        to `costUsd` and is counted in `unpricedRequests`. Requests stored before completion tokens
+        were recorded count them as 0.
+
+        This is not a chat request: it stores nothing, logs nothing, and has no `requestId`.
+      parameters:
+        - name: since
+          in: query
+          required: false
+          description: A positive whole number followed by `m` (minutes), `h` (hours), or `d` (days).
+          schema:
+            type: string
+            pattern: '^[1-9][0-9]*[mhd]$'
+            default: 24h
+          example: 24h
+      responses:
+        '200':
+          description: The usage report of the window. An empty window gives zeros and `null` percentiles.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsReply'
+              example:
+                window: { since: 24h, from: '2026-11-27T12:00:00.000Z', to: '2026-11-28T12:00:00.000Z' }
+                overall:
+                  requests: 10
+                  errors: 2
+                  promptTokens: 5200
+                  completionTokens: 900
+                  totalTokens: 6100
+                  costUsd: 0.0042
+                  unpricedRequests: 0
+                  p50Ms: 1800
+                  p95Ms: 9400
+                byRoute:
+                  - route: react
+                    requests: 10
+                    errors: 2
+                    promptTokens: 5200
+                    completionTokens: 900
+                    totalTokens: 6100
+                    costUsd: 0.0042
+                    unpricedRequests: 0
+                    p50Ms: 1800
+                    p95Ms: 9400
+                byModel:
+                  - model: vendor/model:free
+                    requests: 10
+                    errors: 2
+                    promptTokens: 5200
+                    completionTokens: 900
+                    totalTokens: 6100
+                    costUsd: 0
+                    unpricedRequests: 0
+                    p50Ms: 1800
+                    p95Ms: 9400
+        '400':
+          description: '`since` is not a whole number followed by `m`, `h`, or `d`. No summary is returned.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatsErrorReply'
+              example:
+                error: invalid_query
+                message: since must be a whole number followed by m, h, or d, for example 24h
+                issues:
+                  - path: [since]
+                    message: since must be a whole number followed by m, h, or d, for example 24h
         '500':
           description: Unexpected server error. The details are in the server log.
           content:
@@ -749,7 +845,7 @@ components:
 
     Metrics:
       type: object
-      required: [llmCalls, latencyMs, historyMessages, recalledMemories, promptTokens, modelUsed, contextBreakdown]
+      required: [llmCalls, latencyMs, historyMessages, recalledMemories, promptTokens, completionTokens, modelUsed, contextBreakdown]
       description: Cost of the run.
       properties:
         modelUsed:
@@ -783,6 +879,10 @@ components:
           type: [integer, 'null']
           minimum: 0
           description: Real input tokens the provider reported over every model call of the run. `null` when none did.
+        completionTokens:
+          type: [integer, 'null']
+          minimum: 0
+          description: Real output tokens the provider reported over every model call of the run. `null` when none did.
         contextBreakdown:
           $ref: '#/components/schemas/ContextBreakdown'
 
@@ -1002,4 +1102,85 @@ components:
         mapping:
           invalid_params: '#/components/schemas/InvalidParamsError'
           request_not_found: '#/components/schemas/RequestNotFoundError'
+          internal: '#/components/schemas/InternalError'
+
+    Usage:
+      type: object
+      required: [requests, errors, promptTokens, completionTokens, totalTokens, costUsd, unpricedRequests, p50Ms, p95Ms]
+      description: The numbers of one set of requests.
+      properties:
+        requests: { type: integer, minimum: 0 }
+        errors:
+          type: integer
+          minimum: 0
+          description: Requests whose outcome is neither `completed` nor `iteration_limit`.
+        promptTokens: { type: integer, minimum: 0, description: "Sum; a request with none reported adds 0." }
+        completionTokens: { type: integer, minimum: 0, description: "Sum; a request with none reported adds 0." }
+        totalTokens: { type: integer, minimum: 0, description: "`promptTokens` plus `completionTokens`." }
+        costUsd:
+          type: number
+          minimum: 0
+          description: Estimated from the price table, rounded to 6 decimals. `:free` models add 0.
+        unpricedRequests:
+          type: integer
+          minimum: 0
+          description: Requests that used tokens on a paid model with no known price. They add nothing to `costUsd`.
+        p50Ms: { type: [integer, 'null'], minimum: 0, description: "Nearest-rank median of the duration. `null` with no requests." }
+        p95Ms: { type: [integer, 'null'], minimum: 0, description: "Nearest-rank 95th percentile of the duration. `null` with no requests." }
+
+    StatsReply:
+      type: object
+      required: [window, overall, byRoute, byModel]
+      properties:
+        window:
+          type: object
+          required: [since, from, to]
+          description: The period the numbers cover. `from` is inclusive.
+          properties:
+            since: { type: string }
+            from: { type: string, format: date-time }
+            to: { type: string, format: date-time }
+        overall:
+          $ref: '#/components/schemas/Usage'
+        byRoute:
+          type: array
+          description: One entry per route present in the window, biggest first. `unknown` holds requests with no route.
+          items:
+            allOf:
+              - $ref: '#/components/schemas/Usage'
+              - type: object
+                required: [route]
+                properties:
+                  route: { type: string, enum: [react, plan-execute, reflect, unknown] }
+        byModel:
+          type: array
+          description: One entry per model present in the window, biggest first. `unknown` holds requests with no model.
+          items:
+            allOf:
+              - $ref: '#/components/schemas/Usage'
+              - type: object
+                required: [model]
+                properties:
+                  model: { type: string, minLength: 1 }
+
+    InvalidQueryError:
+      type: object
+      required: [error, message, issues]
+      properties:
+        error: { type: string, const: invalid_query }
+        message: { type: string }
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/ValidationIssue'
+
+    StatsErrorReply:
+      description: The error bodies of `GET /stats`. None carries a `requestId`.
+      oneOf:
+        - $ref: '#/components/schemas/InvalidQueryError'
+        - $ref: '#/components/schemas/InternalError'
+      discriminator:
+        propertyName: error
+        mapping:
+          invalid_query: '#/components/schemas/InvalidQueryError'
           internal: '#/components/schemas/InternalError'

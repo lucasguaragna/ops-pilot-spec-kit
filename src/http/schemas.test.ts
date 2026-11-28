@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ChatErrorReply, ChatReply, ChatReplyWithId, ChatRequest, ErrorReply, LookupErrorReply, MetricsSchema, RequestReply, toIssues } from "./schemas.ts";
+import { ChatErrorReply, ChatReply, ChatReplyWithId, ChatRequest, ErrorReply, LookupErrorReply, MetricsSchema, RequestReply, StatsErrorReply, StatsQuery, toIssues } from "./schemas.ts";
 
 const breakdown = { system: 100, tools: 200, history: 250, memories: 0, message: 10, total: 560 };
 
@@ -78,7 +78,7 @@ describe("ChatRequest: conversationId", () => {
 
 describe("reply schemas: conversation fields", () => {
   const id = "3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10";
-  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: null, modelUsed: null, contextBreakdown: breakdown };
+  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: null, completionTokens: null, modelUsed: null, contextBreakdown: breakdown };
 
   it("requires conversationId and historyMessages on a 200", () => {
     const reply = { answer: "ok", stopReason: "completed", trace: [], metrics, conversationId: id };
@@ -128,7 +128,7 @@ describe("reply schemas: recalledMemories", () => {
       answer: "ok",
       stopReason: "completed",
       trace: [],
-      metrics: { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 3, promptTokens: null, modelUsed: null, contextBreakdown: breakdown },
+      metrics: { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 3, promptTokens: null, completionTokens: null, modelUsed: null, contextBreakdown: breakdown },
     };
     assert.ok(ChatReply.safeParse(reply).success);
     for (const recalledMemories of [undefined, -1, 1.5]) {
@@ -143,7 +143,7 @@ describe("reply schemas: promptTokens", () => {
     answer: "ok",
     stopReason: "completed",
     trace: [],
-    metrics: { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: 450, modelUsed: null, contextBreakdown: breakdown },
+    metrics: { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: 450, completionTokens: null, modelUsed: null, contextBreakdown: breakdown },
   };
 
   it("accepts a non-negative integer and null", () => {
@@ -166,6 +166,7 @@ describe("MetricsSchema: contextBreakdown", () => {
     historyMessages: 0,
     recalledMemories: 0,
     promptTokens: null,
+    completionTokens: null,
     modelUsed: null,
     contextBreakdown: breakdown,
   };
@@ -192,7 +193,7 @@ describe("MetricsSchema: contextBreakdown", () => {
 });
 
 describe("reply schemas: summarize event", () => {
-  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 8, recalledMemories: 0, promptTokens: null, modelUsed: null, contextBreakdown: breakdown };
+  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 8, recalledMemories: 0, promptTokens: null, completionTokens: null, modelUsed: null, contextBreakdown: breakdown };
   const reply = (event: unknown) => ({ conversationId: "c1", answer: "ok", stopReason: "completed", trace: [event], metrics });
 
   it("accepts a summarize event in a chat reply", () => {
@@ -226,7 +227,7 @@ describe("reply schemas: route event", () => {
     answer: "ok",
     stopReason: "completed",
     trace: [event],
-    metrics: { llmCalls: 1, latencyMs: 1, historyMessages: 0, recalledMemories: 0, promptTokens: null, modelUsed: null, contextBreakdown: breakdown },
+    metrics: { llmCalls: 1, latencyMs: 1, historyMessages: 0, recalledMemories: 0, promptTokens: null, completionTokens: null, modelUsed: null, contextBreakdown: breakdown },
   });
 
   it("accepts a route event", () => {
@@ -252,6 +253,7 @@ describe("reply schemas: model fallback", () => {
     historyMessages: 0,
     recalledMemories: 0,
     promptTokens: null,
+    completionTokens: null,
     modelUsed: "f",
     contextBreakdown: breakdown,
   };
@@ -300,7 +302,7 @@ describe("reply schemas: model fallback", () => {
 describe("reply schemas: requestId", () => {
   const requestId = "0b6f3c2e-5d4a-4f7e-8a1b-2c3d4e5f6a7b";
   const id = "3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10";
-  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: null, modelUsed: null, contextBreakdown: breakdown };
+  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: null, completionTokens: null, modelUsed: null, contextBreakdown: breakdown };
   const reply = { conversationId: id, answer: "ok", stopReason: "completed", trace: [], metrics };
   const runError = { name: "Error", message: "m" };
   const errors: Record<string, unknown>[] = [
@@ -397,5 +399,43 @@ describe("RequestReply and LookupErrorReply", () => {
     assert.equal(LookupErrorReply.safeParse({ error: "invalid_params", message: "m" }).success, false);
     assert.equal(LookupErrorReply.safeParse({ error: "request_not_found", message: "m" }).success, false);
     assert.equal(LookupErrorReply.safeParse({ error: "timeout", message: "m" }).success, false);
+  });
+});
+
+describe("reply schemas: completionTokens", () => {
+  const breakdown = { system: 0, tools: 0, history: 0, memories: 0, message: 1, total: 1 };
+  const metrics = { llmCalls: 1, latencyMs: 2, historyMessages: 0, recalledMemories: 0, promptTokens: 4, completionTokens: 9, modelUsed: null, contextBreakdown: breakdown };
+
+  it("accepts 0, a positive integer, and null", () => {
+    for (const completionTokens of [0, 9, null]) {
+      assert.ok(MetricsSchema.safeParse({ ...metrics, completionTokens }).success);
+    }
+  });
+
+  it("rejects a negative, fractional, string, or missing value", () => {
+    for (const completionTokens of [-1, 1.5, "9", undefined]) {
+      assert.equal(MetricsSchema.safeParse({ ...metrics, completionTokens }).success, false);
+    }
+  });
+});
+
+describe("stats schemas", () => {
+  it("defaults since to 24h and accepts m, h, and d", () => {
+    assert.equal(StatsQuery.parse({}).since, "24h");
+    for (const since of ["15m", "24h", "7d", "1d"]) assert.equal(StatsQuery.parse({ since }).since, since);
+  });
+
+  it("rejects a text that is not a positive whole number and one unit, and a repeated value", () => {
+    for (const since of ["0h", "-3h", "1.5h", "banana", "24", "", " 24h", "24s", ["1h", "2h"]]) {
+      const parsed = StatsQuery.safeParse({ since });
+      assert.equal(parsed.success, false, JSON.stringify(since));
+      assert.deepEqual(toIssues(parsed.error!)[0]?.path, ["since"]);
+    }
+  });
+
+  it("types the error bodies", () => {
+    assert.ok(StatsErrorReply.safeParse({ error: "invalid_query", message: "m", issues: [{ path: ["since"], message: "x" }] }).success);
+    assert.ok(StatsErrorReply.safeParse({ error: "internal", message: "m" }).success);
+    assert.equal(StatsErrorReply.safeParse({ error: "invalid_query", message: "m" }).success, false);
   });
 });

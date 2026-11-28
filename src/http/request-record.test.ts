@@ -16,6 +16,7 @@ const metrics = {
   historyMessages: 0,
   recalledMemories: 0,
   promptTokens: 1840,
+  completionTokens: 210,
   modelUsed: "openai/gpt-4o-mini",
   contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 },
 };

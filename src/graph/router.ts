@@ -11,6 +11,7 @@ export interface RouterResult {
   /** Model calls the router made (1, or 0 if it failed before calling). */
   llmCalls: number;
   promptTokens: number | null;
+  completionTokens: number | null;
   /** The router's calls that went from the primary model to the fallback. */
   switches: Switch[];
   /** The model that answered the router's call; null when none did. */
@@ -54,6 +55,7 @@ const result = (decision: RouteDecision, counter: LlmCallCounter): RouterResult 
   decision,
   llmCalls: counter.count,
   promptTokens: counter.promptTokens,
+  completionTokens: counter.completionTokens,
   switches: counter.switches,
   modelUsed: counter.modelUsed,
 });

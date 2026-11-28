@@ -24,6 +24,7 @@ export const sampleRecord = (overrides: Partial<RequestRecord> = {}): RequestRec
     historyMessages: 3,
     recalledMemories: 1,
     promptTokens: 120,
+    completionTokens: 33,
     modelUsed: "test-model",
     contextBreakdown: { system: 10, tools: 20, history: 30, memories: 5, message: 5, total: 70 },
   },
@@ -90,6 +91,30 @@ export function runRequestStoreContract(label: string, makeStore: () => RequestS
       assert.ok(event && event.type === "answer");
       assert.equal(event.content.length, 100 * 1024);
       assert.equal(event.content, content);
+    });
+
+    it("returns completion tokens, and null when the record has none", () => {
+      const store = makeStore();
+      store.save(sampleRecord(), []);
+      assert.equal(store.find(ID_A)?.metrics?.completionTokens, 33);
+      const none = sampleRecord({ requestId: ID_B, metrics: { ...sampleRecord().metrics!, completionTokens: null } });
+      store.save(none, []);
+      assert.equal(store.find(ID_B)?.metrics?.completionTokens, null);
+    });
+
+    it("lists the records at or after the start, oldest first, without a trace", () => {
+      const store = makeStore();
+      const at = (startedAt: string, requestId: string) => sampleRecord({ requestId, startedAt });
+      const early = "11111111-1111-4111-8111-1111111111a1";
+      const edge = "11111111-1111-4111-8111-1111111111a2";
+      const late = "11111111-1111-4111-8111-1111111111a3";
+      store.save(at("2026-11-20T12:00:00.001Z", late), sampleTrace());
+      store.save(at("2026-11-20T11:59:59.999Z", early), sampleTrace());
+      store.save(at("2026-11-20T12:00:00.000Z", edge), []);
+      const listed = store.listSince("2026-11-20T12:00:00.000Z");
+      assert.deepEqual(listed.map((r) => r.requestId), [edge, late]);
+      assert.ok(listed.every((r) => !("trace" in r)));
+      assert.deepEqual(store.listSince("2026-11-20T12:00:00.002Z"), []);
     });
 
     it("returns null metrics, error, and route as null", () => {

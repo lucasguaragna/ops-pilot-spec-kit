@@ -95,11 +95,11 @@ export function textTurn(text: string): AIMessage {
   return new AIMessage(text);
 }
 
-/** A scripted reply that reports `inputTokens` of input usage, as a provider would. */
-export function withUsage(turn: AIMessage, inputTokens: number): AIMessage {
+/** A scripted reply that reports `inputTokens` of input and `outputTokens` of output usage, as a provider would. */
+export function withUsage(turn: AIMessage, inputTokens: number, outputTokens = 0): AIMessage {
   return new AIMessage({
     content: turn.content,
     tool_calls: turn.tool_calls,
-    usage_metadata: { input_tokens: inputTokens, output_tokens: 0, total_tokens: inputTokens },
+    usage_metadata: { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: inputTokens + outputTokens },
   });
 }

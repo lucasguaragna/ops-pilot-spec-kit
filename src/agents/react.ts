@@ -85,6 +85,7 @@ export function createReactStrategy({ model, tools }: StrategyDependencies): Rea
         llmCalls: counter.count,
         latencyMs: Date.now() - started,
         promptTokens: counter.promptTokens,
+        completionTokens: counter.completionTokens,
         modelUsed: counter.modelUsed,
       };
       if (outcome.stopReason === "completed") {

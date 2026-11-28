@@ -49,6 +49,32 @@ describe("LlmCallCounter", () => {
   });
 });
 
+describe("LlmCallCounter: completion tokens", () => {
+  it("starts null and stays null when no call reported usage", async () => {
+    assert.equal(new LlmCallCounter().completionTokens, null);
+    const model = new ScriptedChatModel([textTurn("a")]);
+    const counter = new LlmCallCounter();
+    await model.invoke("one", { callbacks: [counter] });
+    assert.equal(counter.completionTokens, null);
+  });
+
+  it("sums the output tokens of the calls that reported, and keeps 0 as 0", async () => {
+    const model = new ScriptedChatModel([withUsage(textTurn("a"), 10, 7), textTurn("b"), withUsage(textTurn("c"), 10, 3)]);
+    const counter = new LlmCallCounter();
+    for (const text of ["one", "two", "three"]) await model.invoke(text, { callbacks: [counter] });
+    assert.equal(counter.completionTokens, 10);
+    const zero = new LlmCallCounter();
+    await new ScriptedChatModel([withUsage(textTurn("z"), 5)]).invoke("x", { callbacks: [zero] });
+    assert.equal(zero.completionTokens, 0);
+  });
+
+  it("adds nothing for a failed call", async () => {
+    const counter = new LlmCallCounter();
+    await assert.rejects(new ScriptedChatModel([]).invoke("x", { callbacks: [counter] }));
+    assert.equal(counter.completionTokens, null);
+  });
+});
+
 describe("LlmCallCounter: switches and modelUsed", () => {
   const rateLimited = () => providerError(429, "RateLimitError", "PROVIDER-SECRET-TEXT");
   const resilient = (primary: ScriptedChatModel, fallback: ScriptedChatModel, attempts = 1) =>
