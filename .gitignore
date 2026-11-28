@@ -10,3 +10,6 @@ dist
 
 # SQLite database (OPSPILOT_DB, default ./data/opspilot.db); recreate with npm run seed
 data/
+
+# Playwright MCP screenshots and logs
+.playwright-mcp/

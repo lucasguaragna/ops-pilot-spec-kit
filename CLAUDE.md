@@ -14,6 +14,11 @@ repository follows the course with Claude Code.
 - Tests with `node:test` via `tsx`
 - Express, with SQLite through `node:sqlite` (`DatabaseSync`); file path in `OPSPILOT_DB`
   (default `./data/opspilot.db`), `":memory:"` in tests. Every query uses a prepared statement
+- `web/`: the war room, a separate Vite + React + TypeScript package built under `base: /opspilot/`.
+  It follows `.claude/rules/design.md` and keeps its own copy of the HTTP contract, checked by
+  `src/http/web-contract.test.ts`
+- `OPSPILOT_CORS_ORIGINS` (comma-separated, default `http://localhost:5173`) lists the browser
+  origins allowed to read API replies
 
 ## Commands
 
@@ -23,6 +28,9 @@ repository follows the course with Claude Code.
 - `npm run mcp`: start the `opspilot` MCP server over stdio
 - `npm test`: run the tests
 - `npm run typecheck`: type-check without emitting
+- `npm run dev --prefix web`: start the war room on http://localhost:5173/opspilot/
+- `npm test --prefix web` and `npm run typecheck --prefix web`: test and type-check the war room
+- `npm run build --prefix web`: build the war room to `web/dist/` and check every asset is under `/opspilot/`
 
 ## Conventions
 
@@ -30,7 +38,9 @@ repository follows the course with Claude Code.
 - All external input is validated with zod
 - Domain errors are classes, translated at the edge
 - New logic ships with a test
-- `npm run typecheck` and `npm test` stay green
+- `npm run typecheck` and `npm test` stay green, and so do their `--prefix web` versions
+- `open_incident` and `resolve_incident` never run without a human decision over HTTP: they pause
+  the run with a `202`, and `POST /approvals/:id` runs them
 - NEVER commit secrets and NEVER read `.env`
 - Always use pure functions
 

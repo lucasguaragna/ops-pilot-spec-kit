@@ -29,6 +29,10 @@ const traceFor = (type: (typeof TRACE_EVENT_TYPES)[number]): NodeTraceEvent => {
       return { type, route: "react", reason: "hunter2", source: "router", node: "router" };
     case "fallback":
       return { type, from: "a", to: "b", error: "RateLimitError", node: "react" };
+    case "approval_request":
+      return { type, actionId: "a1", tool: "resolve_incident", args: { id: "hunter2" }, node: "react" };
+    case "approval_decision":
+      return { type, actionId: "a1", decision: "approved", result: "hunter2", node: "context" };
   }
 };
 
@@ -227,6 +231,8 @@ describe("traceEventFields", () => {
       summarize: { absorbed: 4 },
       route: { route: "react", source: "router" },
       fallback: { from: "a", to: "b", error: "RateLimitError" },
+      approval_request: { actionId: "a1", tool: "resolve_incident" },
+      approval_decision: { actionId: "a1", decision: "approved" },
     };
     for (const type of TRACE_EVENT_TYPES) {
       assert.deepEqual(traceEventFields(traceFor(type)), expected[type], type);

@@ -18,6 +18,11 @@ export interface ProductionGraphDependencies {
   /** The summarization step, or a constant `not_due` one. Never throws. */
   summarize: () => Promise<SummarizationStep>;
   maxIterations: number;
+  /**
+   * Stops only the strategy (an approval pause), so the graph still reaches the response node with
+   * the partial result. The graph's own signal (the timeout) stops everything.
+   */
+  pauseSignal?: AbortSignal;
 }
 
 export interface ProductionGraphInput {
@@ -79,7 +84,7 @@ export async function runProductionGraph(
   input: ProductionGraphInput,
   { signal }: { signal?: AbortSignal },
 ): Promise<ProductionGraphResult> {
-  const { router, strategyFor, summarize, maxIterations } = dependencies;
+  const { router, strategyFor, summarize, maxIterations, pauseSignal } = dependencies;
   const started = Date.now();
 
   const contextNode = async (state: State) => {
@@ -130,7 +135,9 @@ export async function runProductionGraph(
   };
 
   const strategyNode = (route: Route) => async (state: State, config: RunnableConfig) => {
-    const result = await strategyFor(route).run(state.input, { maxIterations, signal: config.signal });
+    const signals = [config.signal, pauseSignal].filter((item): item is AbortSignal => item !== undefined);
+    const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    const result = await strategyFor(route).run(state.input, { maxIterations, signal });
     return {
       strategyResult: result,
       trace: finalizeTrace(route, result),

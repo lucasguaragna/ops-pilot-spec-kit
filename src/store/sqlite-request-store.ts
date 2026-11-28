@@ -17,7 +17,7 @@ import { resolveDbPath } from "./sqlite-ops-store.ts";
  * The CHECK lists are literal text on purpose: they are the second line of defence, so they must
  * not move with the zod enums. A parity test keeps them in step.
  */
-export const REQUEST_SCHEMA = `
+const REQUESTS_TABLE = `
 CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY CHECK (length(id) > 0),
   conversation_id TEXT,
@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS requests (
   route_source TEXT CHECK (route_source IN ('router', 'override', 'fallback')),
   outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'iteration_limit', 'invalid_body',
     'unknown_strategy', 'conversation_not_found', 'run_failed', 'model_unavailable', 'timeout',
-    'internal')),
+    'internal', 'awaiting_approval', 'approval_pending', 'approval_not_found', 'approval_decided',
+    'approval_expired')),
   http_status INTEGER NOT NULL CHECK (http_status BETWEEN 100 AND 599),
   started_at TEXT NOT NULL,
   duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
@@ -42,20 +43,38 @@ CREATE TABLE IF NOT EXISTS requests (
   CHECK ((route IS NULL) = (route_source IS NULL)),
   CHECK ((error_name IS NULL) = (error_message IS NULL)),
   CHECK ((llm_calls IS NULL) = (context_breakdown IS NULL))
-) STRICT;
+) STRICT;`;
 
-CREATE INDEX IF NOT EXISTS requests_started_at ON requests(started_at);
+const REQUESTS_INDEX = `
+CREATE INDEX IF NOT EXISTS requests_started_at ON requests(started_at);`;
 
+const TRACE_EVENTS_TABLE = `
 CREATE TABLE IF NOT EXISTS trace_events (
   request_id TEXT NOT NULL REFERENCES requests(id),
   position INTEGER NOT NULL CHECK (position >= 0),
   node TEXT NOT NULL CHECK (node IN ('context', 'router', 'react', 'plan-execute', 'reflect', 'response')),
   type TEXT NOT NULL CHECK (type IN ('thought', 'action', 'observation', 'plan', 'critique',
-    'answer', 'summarize', 'route', 'fallback')),
+    'answer', 'summarize', 'route', 'fallback', 'approval_request', 'approval_decision')),
   payload TEXT NOT NULL CHECK (json_valid(payload)),
   PRIMARY KEY (request_id, position)
-) STRICT;
+) STRICT;`;
+
+export const REQUEST_SCHEMA = `${REQUESTS_TABLE}
+
+${REQUESTS_INDEX}
+
+${TRACE_EVENTS_TABLE}
 `;
+
+/** The newest value of each CHECK list: a table whose SQL lacks it was made by an older version. */
+const NEWEST_REQUEST_OUTCOME = "'approval_expired'";
+const NEWEST_TRACE_TYPE = "'approval_decision'";
+
+const REQUEST_COLUMNS =
+  "id, conversation_id, route, route_source, outcome, http_status, started_at, duration_ms, error_name, " +
+  "error_message, llm_calls, latency_ms, history_messages, recalled_memories, prompt_tokens, completion_tokens, " +
+  "model_used, context_breakdown";
+const TRACE_COLUMNS = "request_id, position, node, type, payload";
 
 type Row = Record<string, unknown>;
 
@@ -115,6 +134,7 @@ export class SqliteRequestStore implements RequestStore {
       this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
       this.db.exec(REQUEST_SCHEMA);
       this.addMissingColumns();
+      this.rebuildStaleChecks();
 
       this.insertRequest = this.db.prepare(
         "INSERT INTO requests (id, conversation_id, route, route_source, outcome, http_status, started_at, " +
@@ -153,6 +173,45 @@ export class SqliteRequestStore implements RequestStore {
     const columns = this.db.prepare("PRAGMA table_info(requests)").all().map((row) => String(row.name));
     if (!columns.includes("completion_tokens")) {
       this.db.exec("ALTER TABLE requests ADD COLUMN completion_tokens INTEGER");
+    }
+  }
+
+  /**
+   * SQLite cannot alter a CHECK, so a table made before a list gained values is rebuilt: a new
+   * table with the current SQL, the rows copied, the old one dropped, the new one renamed. One
+   * transaction, so a failure leaves the file as it was. A current file is left alone.
+   */
+  private rebuildStaleChecks(): void {
+    const sqlOf = (table: string) =>
+      String(this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql ?? "");
+    const staleRequests = !sqlOf("requests").includes(NEWEST_REQUEST_OUTCOME);
+    const staleEvents = !sqlOf("trace_events").includes(NEWEST_TRACE_TYPE);
+    if (!staleRequests && !staleEvents) return;
+
+    // Foreign keys stay off while trace_events points at a table being replaced (SQLite's documented procedure).
+    this.db.exec("PRAGMA foreign_keys = OFF");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (staleRequests) {
+        this.db.exec(REQUESTS_TABLE.replace("IF NOT EXISTS requests (", "requests_rebuilt ("));
+        this.db.exec(`INSERT INTO requests_rebuilt (${REQUEST_COLUMNS}) SELECT ${REQUEST_COLUMNS} FROM requests`);
+        this.db.exec("DROP TABLE requests");
+        this.db.exec("ALTER TABLE requests_rebuilt RENAME TO requests");
+        this.db.exec(REQUESTS_INDEX);
+      }
+      if (staleEvents) {
+        this.db.exec(TRACE_EVENTS_TABLE.replace("IF NOT EXISTS trace_events (", "trace_events_rebuilt ("));
+        this.db.exec(`INSERT INTO trace_events_rebuilt (${TRACE_COLUMNS}) SELECT ${TRACE_COLUMNS} FROM trace_events`);
+        this.db.exec("DROP TABLE trace_events");
+        this.db.exec("ALTER TABLE trace_events_rebuilt RENAME TO trace_events");
+      }
+      if (this.db.prepare("PRAGMA foreign_key_check").all().length > 0) throw new Error("Foreign key check failed after rebuild");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    } finally {
+      this.db.exec("PRAGMA foreign_keys = ON");
     }
   }
 

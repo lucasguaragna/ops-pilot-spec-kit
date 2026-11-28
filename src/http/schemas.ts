@@ -2,6 +2,7 @@ import { z } from "zod";
 import { RequestRecordObject, routeSourceMatchesRoute, routeSourceMatchesRouteIssue, StatsReport, UserId } from "../domain/schemas.ts";
 import { DEFAULT_SINCE, SINCE_PATTERN_SOURCE } from "../stats/since.ts";
 import { NODE_NAMES, ROUTES } from "../graph/routing.ts";
+import { WRITE_TOOLS } from "../domain/types.ts";
 
 export const ChatRequest = z.object({
   message: z.string().trim().min(1),
@@ -52,6 +53,20 @@ export const TraceEventSchema = z.discriminatedUnion("type", [
     to: z.string().min(1),
     /** A class name, never provider text. */
     error: z.string().min(1),
+  }),
+  z.object({
+    node: Node,
+    type: z.literal("approval_request"),
+    actionId: z.string().min(1),
+    tool: z.enum(WRITE_TOOLS),
+    args: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
+    node: Node,
+    type: z.literal("approval_decision"),
+    actionId: z.string().min(1),
+    decision: z.enum(["approved", "denied"]),
+    result: z.string().optional(),
   }),
 ]);
 
@@ -123,6 +138,20 @@ export const ErrorReply = z.discriminatedUnion("error", [
     conversationId: z.string().min(1),
   }),
   z.object({ error: z.literal("conversation_not_found"), message: z.string(), conversationId: z.string() }),
+  z.object({
+    error: z.literal("approval_pending"),
+    message: z.string(),
+    conversationId: z.string().min(1),
+    actionId: z.string().min(1),
+  }),
+  z.object({ error: z.literal("approval_not_found"), message: z.string(), actionId: z.string() }),
+  z.object({
+    error: z.literal("approval_decided"),
+    message: z.string(),
+    actionId: z.string(),
+    state: z.enum(["approved", "denied", "expired"]),
+  }),
+  z.object({ error: z.literal("approval_expired"), message: z.string(), actionId: z.string() }),
   z.object({ error: z.literal("internal"), message: z.string() }),
 ]);
 export type ErrorReply = z.infer<typeof ErrorReply>;
@@ -133,6 +162,31 @@ export const RequestIdField = z.object({ requestId: z.uuid() });
 /** A 200 body of POST /chat: the reply plus the request id. */
 export const ChatReplyWithId = ChatReply.extend(RequestIdField.shape);
 export type ChatReplyWithId = z.infer<typeof ChatReplyWithId>;
+
+/** The 202 of POST /chat and POST /approvals/:id: the run paused before a write tool. */
+export const ApprovalReply = z.object({
+  conversationId: z.string().min(1),
+  status: z.literal("awaiting_approval"),
+  pendingAction: z.object({
+    actionId: z.uuid(),
+    tool: z.enum(WRITE_TOOLS),
+    args: z.record(z.string(), z.unknown()),
+    expiresAt: z.iso.datetime(),
+  }),
+  trace: z.array(TraceEventSchema),
+  metrics: MetricsSchema,
+});
+export type ApprovalReply = z.infer<typeof ApprovalReply>;
+
+export const ApprovalReplyWithId = ApprovalReply.extend(RequestIdField.shape);
+export type ApprovalReplyWithId = z.infer<typeof ApprovalReplyWithId>;
+
+/** The body of POST /approvals/:id. */
+export const DecisionRequest = z.object({ decision: z.enum(["approve", "deny"]) });
+export type DecisionRequest = z.infer<typeof DecisionRequest>;
+
+/** The path of POST /approvals/:id. A malformed id is a 400. */
+export const DecisionParams = z.object({ id: z.uuid() });
 
 /** A non-200 body of POST /chat: any error reply plus the request id. */
 export const ChatErrorReply = ErrorReply.and(RequestIdField);

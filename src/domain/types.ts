@@ -13,7 +13,15 @@ export type TraceEvent =
    * A model call switched from the primary model to the fallback model. `error` is the class name
    * of the error that ended the primary attempts, never provider text.
    */
-  | { type: "fallback"; from: string; to: string; error: string };
+  | { type: "fallback"; from: string; to: string; error: string }
+  /** The run paused before a write tool; the engineer must approve or deny `actionId`. */
+  | { type: "approval_request"; actionId: string; tool: WriteTool; args: Record<string, unknown> }
+  /** The engineer's decision on `actionId`; `result` is the held tool's output, only when approved. */
+  | { type: "approval_decision"; actionId: string; decision: "approved" | "denied"; result?: string };
+
+/** The tools that change the ops state. They never run without the engineer's approval over HTTP. */
+export const WRITE_TOOLS = ["open_incident", "resolve_incident"] as const;
+export type WriteTool = (typeof WRITE_TOOLS)[number];
 
 /** Every trace event type. The check below fails the build if it drifts from `TraceEvent`. */
 export const TRACE_EVENT_TYPES = [
@@ -26,6 +34,8 @@ export const TRACE_EVENT_TYPES = [
   "summarize",
   "route",
   "fallback",
+  "approval_request",
+  "approval_decision",
 ] as const satisfies readonly TraceEvent["type"][];
 
 /** The strategies the production graph can run. Each is also the name of its graph node. */

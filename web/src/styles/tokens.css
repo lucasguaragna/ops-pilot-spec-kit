@@ -1,0 +1,86 @@
+/* Design tokens for the war room. Components use only these, never raw values (.claude/rules/design.md). */
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  --text-xs: 12px;
+  --text-sm: 14px;
+  --text-md: 16px;
+  --text-lg: 20px;
+  --text-xl: 24px;
+  --text-2xl: 32px;
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 8px;
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.08), 0 1px 3px rgb(0 0 0 / 0.06);
+
+  --content-width: 760px;
+
+  --color-bg: #f6f7f9;
+  --color-surface: #ffffff;
+  --color-surface-2: #eef0f3;
+  --color-text: #1a1d23;
+  --color-text-muted: #545b66;
+  --color-border: #c9ced6;
+  --color-accent: #1f5fd1;
+  --color-accent-text: #ffffff;
+  --color-critical: #b42318;
+  --color-critical-bg: #fdecea;
+  --color-warning: #8a5300;
+  --color-warning-bg: #fff4e0;
+  --color-ok: #17663a;
+  --color-ok-bg: #e7f6ec;
+  --color-focus: #1f5fd1;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-bg: #15171b;
+    --color-surface: #1e2127;
+    --color-surface-2: #282c34;
+    --color-text: #e8eaee;
+    --color-text-muted: #a9b0bb;
+    --color-border: #3d434d;
+    --color-accent: #7aa7ff;
+    --color-accent-text: #0d1526;
+    --color-critical: #ff8a80;
+    --color-critical-bg: #3a1d1b;
+    --color-warning: #ffc266;
+    --color-warning-bg: #3a2c14;
+    --color-ok: #6fd99a;
+    --color-ok-bg: #16301f;
+    --color-focus: #7aa7ff;
+    --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
+  }
+}
+
+:root[data-theme="dark"] {
+  --color-bg: #15171b;
+  --color-surface: #1e2127;
+  --color-surface-2: #282c34;
+  --color-text: #e8eaee;
+  --color-text-muted: #a9b0bb;
+  --color-border: #3d434d;
+  --color-accent: #7aa7ff;
+  --color-accent-text: #0d1526;
+  --color-critical: #ff8a80;
+  --color-critical-bg: #3a1d1b;
+  --color-warning: #ffc266;
+  --color-warning-bg: #3a2c14;
+  --color-ok: #6fd99a;
+  --color-ok-bg: #16301f;
+  --color-focus: #7aa7ff;
+  --shadow-1: 0 1px 2px rgb(0 0 0 / 0.4);
+}
