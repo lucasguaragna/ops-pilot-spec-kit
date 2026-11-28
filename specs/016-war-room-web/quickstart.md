@@ -11,11 +11,13 @@ The entities and states are in [data-model.md](data-model.md).
 
 ## 1. Automated checks (must stay green)
 
+The first line checks the API, including `web-contract.test.ts`. The second checks the web's pure
+modules. The build runs `check-base`, which fails if any asset is outside `/opspilot/`.
+
 ```bash
-npm run typecheck && npm test                              # API, including web-contract.test.ts
-npm run typecheck --prefix web && npm test --prefix web    # web pure modules
-npm run build --prefix web                                 # build under /opspilot/
-grep -c '"/opspilot/' web/dist/index.html                  # > 0: assets live under the base
+npm run typecheck && npm test
+npm run typecheck --prefix web && npm test --prefix web
+npm run build --prefix web
 ```
 
 Expected: the tests cover the gate (approved, denied, and new keys; abort sets the pending action),
@@ -25,8 +27,15 @@ and settings validation.
 
 ## 2. Approval flow over HTTP (no browser)
 
+Start the API on :3000 in one terminal:
+
 ```bash
-npm run dev    # API on :3000
+npm run dev
+```
+
+Then, in another terminal:
+
+```bash
 curl -si localhost:3000/chat -H 'Content-Type: application/json' \
   -d '{"message":"resolve INC-001, the rollback fixed it"}'
 ```
@@ -64,8 +73,10 @@ headers. With `-H 'Origin: http://evil.test'` the reply has no `Access-Control-*
 
 ## 4. War room in the browser
 
+Start the war room, then open http://localhost:5173/opspilot/:
+
 ```bash
-npm run dev --prefix web   # http://localhost:5173/opspilot/
+npm run dev --prefix web
 ```
 
 1. Empty state with example questions. Click one, and the answer appears.
@@ -82,8 +93,14 @@ npm run dev --prefix web   # http://localhost:5173/opspilot/
 
 ## 5. Published build on another origin
 
+Serve the build on another origin (http://localhost:4173/opspilot/) and start the API with that
+origin allowed, each in its own terminal:
+
 ```bash
-npm run build --prefix web && npx --prefix web vite preview --port 4173   # http://localhost:4173/opspilot/
+npm run build --prefix web && npm run preview --prefix web
+```
+
+```bash
 OPSPILOT_CORS_ORIGINS=http://localhost:4173 npm run dev
 ```
 

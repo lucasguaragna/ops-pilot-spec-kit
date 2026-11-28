@@ -100,3 +100,60 @@ describe("SqliteRequestStore: a database made before completion tokens", () => {
     again.close();
   });
 });
+
+describe("SqliteRequestStore: a database made before the approval values", () => {
+  const dirs: string[] = [];
+  after(() => {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  });
+
+  const OLD_ID = "44444444-4444-4444-8444-444444444444";
+  const tableSql = (file: string) => {
+    const db = new DatabaseSync(file);
+    try {
+      return db.prepare("SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'index') ORDER BY name").all();
+    } finally {
+      db.close();
+    }
+  };
+
+  it("rebuilds both tables on open, keeps every row, and leaves a current file alone", () => {
+    const dir = mkdtempSync(join(tmpdir(), "opspilot-old-checks-"));
+    dirs.push(dir);
+    const file = join(dir, "old.db");
+    const oldSchema = REQUEST_SCHEMA.replace(
+      ", 'awaiting_approval', 'approval_pending', 'approval_not_found', 'approval_decided',\n    'approval_expired'",
+      "",
+    ).replace(", 'approval_request', 'approval_decision'", "");
+    assert.ok(!oldSchema.includes("approval"));
+    const old = new DatabaseSync(file);
+    old.exec(oldSchema);
+    old
+      .prepare(
+        "INSERT INTO requests (id, conversation_id, route, route_source, outcome, http_status, started_at, duration_ms) " +
+          "VALUES (?, 'c', 'react', 'router', 'completed', 200, '2026-11-20T10:00:00.000Z', 5)",
+      )
+      .run(OLD_ID);
+    old
+      .prepare("INSERT INTO trace_events (request_id, position, node, type, payload) VALUES (?, 0, 'react', 'answer', ?)")
+      .run(OLD_ID, JSON.stringify({ content: "old answer" }));
+    old.close();
+
+    const store = new SqliteRequestStore(file);
+    assert.deepEqual(store.find(OLD_ID)?.trace, [{ position: 0, node: "react", type: "answer", content: "old answer" }]);
+    const awaiting = { ...sampleRecord(), outcome: "awaiting_approval" as const, httpStatus: 202 };
+    const approvalTrace: NodeTraceEvent[] = [
+      { node: "react", type: "approval_request", actionId: "a1", tool: "resolve_incident", args: { id: "INC-001" } },
+    ];
+    store.save(awaiting, approvalTrace);
+    assert.equal(store.find(awaiting.requestId)?.outcome, "awaiting_approval");
+    store.close();
+
+    const afterFirstOpen = tableSql(file);
+    const again = new SqliteRequestStore(file);
+    assert.equal(again.listSince("2026-11-20T00:00:00.000Z").length, 2);
+    again.close();
+    assert.deepEqual(tableSql(file), afterFirstOpen);
+    assert.ok(afterFirstOpen.some((row) => row.name === "requests_started_at"));
+  });
+});

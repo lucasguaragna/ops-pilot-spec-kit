@@ -2,19 +2,30 @@ import type { SummarizationStep } from "../agents/history-summarizer.ts";
 import type { LearningOutcome } from "../agents/learning-reflector.ts";
 import { toRunError } from "../agents/run-outcome.ts";
 import type { ContextBreakdown } from "../context/breakdown.ts";
-import { MODEL_UNAVAILABLE_ERROR_NAME, type ConversationNotFoundError, type UnknownStrategyError } from "../domain/errors.ts";
-import type { NewMessage } from "../domain/schemas.ts";
+import { expiresAt } from "../domain/approval.ts";
+import {
+  MODEL_UNAVAILABLE_ERROR_NAME,
+  type ApprovalDecidedError,
+  type ApprovalExpiredError,
+  type ApprovalNotFoundError,
+  type ApprovalPendingError,
+  type ConversationNotFoundError,
+  type UnknownStrategyError,
+} from "../domain/errors.ts";
+import type { NewMessage, PendingAction } from "../domain/schemas.ts";
 import type { LogEvent } from "../obs/logger.ts";
 import type { Metrics, NodeTraceEvent, RunError, RunResult } from "../domain/types.ts";
 // Type-only, so the import cycle with chat-service.ts disappears at run time.
 import type { TimedRun } from "./chat-service.ts";
-import type { ChatReply, ErrorReply } from "./schemas.ts";
+import type { ApprovalReply, ChatReply, ErrorReply } from "./schemas.ts";
 
 /** What happened to the run itself. */
 export type RunOutcome =
   | { kind: "result"; result: RunResult<NodeTraceEvent> }
   | { kind: "thrown"; error: unknown }
-  | { kind: "timeout"; timeoutMs: number };
+  | { kind: "timeout"; timeoutMs: number }
+  /** The run paused before a write tool; `action` is stored and waits for a decision. */
+  | { kind: "awaiting_approval"; action: PendingAction; trace: NodeTraceEvent[]; metrics: Metrics };
 
 /** The conversation a request ran in, and how many earlier messages the agent was given. */
 export interface ConversationInfo {
@@ -44,7 +55,7 @@ const contextMetrics = (outcome: ChatOutcome) => ({
 
 export interface HttpReply {
   status: number;
-  body: ChatReply | ErrorReply;
+  body: ChatReply | ApprovalReply | ErrorReply;
 }
 
 const RUN_FAILED_MESSAGE = "The run stopped with an error";
@@ -142,7 +153,52 @@ export function toHttpReply(outcome: ChatOutcome): HttpReply {
           conversationId: conversation.id,
         },
       };
+    case "awaiting_approval": {
+      const { action } = outcome;
+      return {
+        status: 202,
+        body: {
+          conversationId: conversation.id,
+          status: "awaiting_approval",
+          pendingAction: {
+            actionId: action.actionId,
+            tool: action.tool,
+            args: action.args,
+            expiresAt: expiresAt(action).toISOString(),
+          },
+          trace: outcome.trace,
+          metrics: { ...outcome.metrics, ...contextMetrics(outcome) },
+        },
+      };
+    }
   }
+}
+
+export function approvalPendingReply(error: ApprovalPendingError): HttpReply {
+  return {
+    status: 409,
+    body: {
+      error: "approval_pending",
+      message: "Approve or deny the pending action of this conversation first",
+      conversationId: error.conversationId,
+      actionId: error.actionId,
+    },
+  };
+}
+
+export function approvalNotFoundReply(error: ApprovalNotFoundError): HttpReply {
+  return { status: 404, body: { error: "approval_not_found", message: error.message, actionId: error.actionId } };
+}
+
+export function approvalDecidedReply(error: ApprovalDecidedError): HttpReply {
+  return {
+    status: 409,
+    body: { error: "approval_decided", message: error.message, actionId: error.actionId, state: error.state },
+  };
+}
+
+export function approvalExpiredReply(error: ApprovalExpiredError): HttpReply {
+  return { status: 410, body: { error: "approval_expired", message: error.message, actionId: error.actionId } };
 }
 
 export function unknownStrategyReply(error: UnknownStrategyError): HttpReply {

@@ -7,6 +7,7 @@ import { silentLogger } from "./capture-logger.ts";
 import { FakeConversationStore } from "./fake-conversation-store.ts";
 import { FakeEmbedder } from "./fake-embedder.ts";
 import { FakeMemoryStore } from "./fake-memory-store.ts";
+import { FakePendingActionStore } from "./fake-pending-action-store.ts";
 import { FakeRequestStore } from "./fake-request-store.ts";
 import { NO_LEARNING } from "./learning-turns.ts";
 import { ScriptedChatModel } from "./scripted-chat-model.ts";
@@ -23,9 +24,13 @@ export function closeServers(): void {
   for (const server of servers.splice(0)) server.close();
 }
 
-/** Starts the app on a free port and returns its base URL. */
+/**
+ * Starts the app on a free port and returns its base URL. It binds the same host the URL names: a
+ * server on every interface can share its port number with another process bound to 127.0.0.1
+ * only, and then the test talks to that process instead.
+ */
 export async function startServer(settings: AppSettings): Promise<string> {
-  const server = createApp(settings).listen(0);
+  const server = createApp(settings).listen(0, "127.0.0.1");
   servers.push(server);
   await new Promise<void>((resolve) => server.once("listening", resolve));
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -95,6 +100,7 @@ export function settingsFor(
     conversations: new FakeConversationStore(),
     memories: new FakeMemoryStore({ embedder: new FakeEmbedder() }),
     requests: new FakeRequestStore(),
+    pendingActions: new FakePendingActionStore(),
     logger: silentLogger,
     ...extra,
   };

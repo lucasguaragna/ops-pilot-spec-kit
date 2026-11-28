@@ -113,9 +113,19 @@ describe("toRequestRecord", () => {
 });
 
 describe("outcomeOf and routeOf", () => {
-  it("outcomeOf reads stopReason or error", () => {
+  it("outcomeOf reads stopReason, status, or error", () => {
     assert.equal(outcomeOf(ok("iteration_limit")), "iteration_limit");
     assert.equal(outcomeOf({ requestId, error: "internal", message: "x" }), "internal");
+    assert.equal(outcomeOf({ requestId, error: "approval_expired", message: "x", actionId: "a" }), "approval_expired");
+    const { stopReason: _stop, answer: _answer, ...rest } = ok("completed");
+    assert.equal(
+      outcomeOf({
+        ...rest,
+        status: "awaiting_approval",
+        pendingAction: { actionId: "0b6f0d4e-1f0e-4a43-9c7e-2f1a3c4d5e6f", tool: "resolve_incident", args: {}, expiresAt: "2026-11-28T18:15:00.000Z" },
+      }),
+      "awaiting_approval",
+    );
   });
   it("routeOf of an empty trace is null", () => {
     assert.deepEqual(routeOf([]), { route: null, routeSource: null });

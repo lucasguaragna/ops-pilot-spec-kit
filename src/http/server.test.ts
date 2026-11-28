@@ -17,6 +17,7 @@ import {
   fakeRouter,
   fakeStrategy,
   postChat,
+  postChatRaw,
   settingsFor,
   startServer,
 } from "../testing/test-server.ts";
@@ -801,5 +802,48 @@ describe("POST /chat: a forced route", () => {
     assert.equal(status, 422);
     assert.deepEqual(json.knownStrategies, ["react", "plan-execute", "reflect"]);
     assert.equal(created, 0);
+  });
+});
+
+describe("CORS", () => {
+  const preflight = (baseUrl: string, path: string, origin: string) =>
+    fetch(`${baseUrl}${path}`, {
+      method: "OPTIONS",
+      headers: { Origin: origin, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type" },
+    });
+
+  it("answers a preflight from the default dev origin with 204 and the allowed methods and headers", async () => {
+    const baseUrl = await startServer(settingsFor({ react: fakeStrategy("react", completed("ok")) }));
+    const response = await preflight(baseUrl, "/chat", "http://localhost:5173");
+    assert.equal(response.status, 204);
+    assert.equal(response.headers.get("access-control-allow-origin"), "http://localhost:5173");
+    assert.equal(response.headers.get("access-control-allow-methods"), "GET, POST, OPTIONS");
+    assert.equal(response.headers.get("access-control-allow-headers"), "Content-Type");
+  });
+
+  it("sends no CORS headers to an origin that is not allowed", async () => {
+    const baseUrl = await startServer(settingsFor({ react: fakeStrategy("react", completed("ok")) }));
+    const response = await preflight(baseUrl, "/chat", "http://evil.test");
+    assert.equal(response.headers.get("access-control-allow-origin"), null);
+    const { headers } = await postChatRaw(baseUrl, { message: "hi" }, { Origin: "http://evil.test" });
+    assert.equal(headers.get("access-control-allow-origin"), null);
+  });
+
+  it("exposes X-Request-Id on a POST /chat from an allowed origin", async () => {
+    const baseUrl = await startServer(settingsFor({ react: fakeStrategy("react", completed("ok")) }));
+    const { status, headers, json } = await postChatRaw(baseUrl, { message: "hi" }, { Origin: "http://localhost:5173" });
+    assert.equal(status, 200);
+    assert.equal(headers.get("access-control-allow-origin"), "http://localhost:5173");
+    assert.equal(headers.get("access-control-expose-headers"), "X-Request-Id");
+    assert.equal(headers.get("x-request-id"), json.requestId);
+  });
+
+  it("uses the configured list instead of the default", async () => {
+    const baseUrl = await startServer(
+      settingsFor({ react: fakeStrategy("react", completed("ok")) }, { corsOrigins: ["http://localhost:4173"] }),
+    );
+    assert.equal((await preflight(baseUrl, "/approvals/0b6f0d4e-1f0e-4a43-9c7e-2f1a3c4d5e6f", "http://localhost:4173")).status, 204);
+    const blocked = await preflight(baseUrl, "/chat", "http://localhost:5173");
+    assert.equal(blocked.headers.get("access-control-allow-origin"), null);
   });
 });

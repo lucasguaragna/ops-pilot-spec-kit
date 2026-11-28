@@ -78,11 +78,13 @@ describe("costOf", () => {
 });
 
 describe("summarize", () => {
-  it("counts requests and errors by outcome: only completed and iteration_limit are not errors", () => {
+  it("counts requests and errors by outcome: only completed, iteration_limit, and awaiting_approval are not errors", () => {
     const records = REQUEST_OUTCOMES.map((outcome) => record({ outcome }));
     const usage = summarize(records, PRICES);
     assert.equal(usage.requests, REQUEST_OUTCOMES.length);
-    assert.equal(usage.errors, REQUEST_OUTCOMES.length - 2);
+    assert.equal(usage.errors, REQUEST_OUTCOMES.length - 3);
+    assert.equal(summarize([record({ outcome: "awaiting_approval" })], PRICES).errors, 0);
+    assert.equal(summarize([record({ outcome: "approval_expired" })], PRICES).errors, 1);
   });
 
   it("sums tokens with null as 0, and totals them", () => {

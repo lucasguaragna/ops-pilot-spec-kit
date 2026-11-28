@@ -73,8 +73,16 @@ abort error. The gate only aborts its own run-scoped controller, never the reque
 going. The abort stops the run whatever the tool node does with errors, and the holder is the one
 source of truth.
 
-**Alternatives considered**: throw a custom error from the tool. Rejected because the tool node
-may swallow it, and plan-execute catches tool errors on its own.
+**Update (implementation)**: the abort alone did not stop `createAgent`. LangGraph kept running the
+agent's steps in the background, and the model calls received an internal signal that was never
+aborted, so the model was called again after the pause. The gate now also throws LangGraph's
+`GraphInterrupt`. The agent's tool node rethrows that error instead of feeding it back to the
+model, which ends the loop, and plan-execute rethrows it because its signal is aborted. Tests in
+`src/agents/approval-gate.test.ts` pin this: one model call for ReAct and no tool run for
+plan-execute.
+
+**Alternatives considered**: throw a plain custom error from the tool. Rejected because the tool node
+turns it into an observation and keeps looping.
 
 ## R3. Trace and request records for approvals
 

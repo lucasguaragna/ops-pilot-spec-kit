@@ -6,10 +6,13 @@ import { createRouter, type Router } from "../graph/router.ts";
 import type { MemoryStore } from "../memory/memory-store.ts";
 import type { ConversationStore } from "../store/conversation-store.ts";
 import type { RequestStore } from "../store/request-store.ts";
+import type { PendingActionStore } from "../store/pending-action-store.ts";
 import type { Logger } from "../obs/logger.ts";
 import { randomUUID } from "node:crypto";
 import { BackgroundTasks } from "./background-tasks.ts";
 import { postChat } from "./chat-controller.ts";
+import { postApproval } from "./approval-controller.ts";
+import { corsMiddleware, DEFAULT_CORS_ORIGINS } from "./cors.ts";
 import { MODEL_PRICES, type Prices } from "../stats/prices.ts";
 import { getRequest } from "./request-controller.ts";
 import { getStats } from "./stats-controller.ts";
@@ -34,6 +37,8 @@ export interface AppSettings {
   memories: MemoryStore;
   /** Required, so production can never fall back to a test double. */
   requests: RequestStore;
+  /** Write tool calls waiting for a decision. Required, like the other stores. */
+  pendingActions: PendingActionStore;
   /** Required, so production can never run without logs and tests stay silent. */
   logger: Logger;
   /** Draws the id of each /chat request. A test seam; production uses randomUUID. */
@@ -52,6 +57,10 @@ export interface AppSettings {
   summaryTimeoutMs?: number;
   /** Price per model for the cost in GET /stats. A test seam; production uses `MODEL_PRICES`. */
   prices?: Prices;
+  /** Browser origins allowed to read replies (OPSPILOT_CORS_ORIGINS); default: the war room's dev origin. */
+  corsOrigins?: readonly string[];
+  /** Actions whose decision is running its tool right now, so a double submit cannot run it twice. */
+  approvalsInFlight?: Set<string>;
 }
 
 /** The settings with every default filled in. */
@@ -68,6 +77,8 @@ export function resolveSettings(settings: AppSettings): ResolvedSettings {
     learningTimeoutMs: LEARNING_TIMEOUT_MS,
     summaryTimeoutMs: SUMMARY_TIMEOUT_MS,
     prices: MODEL_PRICES,
+    corsOrigins: DEFAULT_CORS_ORIGINS,
+    approvalsInFlight: new Set(),
     ...settings,
   };
 }
@@ -109,9 +120,13 @@ function internalError(settings: ResolvedSettings): ErrorRequestHandler {
 export function createApp(settings: AppSettings): express.Express {
   const resolved = resolveSettings(settings);
   const app = express();
+  // First, so preflights end here and every reply, errors included, carries the headers.
+  app.use(corsMiddleware(resolved.corsOrigins));
   app.use("/chat", requestContext(resolved));
+  app.use("/approvals", requestContext(resolved));
   app.use(express.json());
   app.post("/chat", postChat(resolved));
+  app.post("/approvals/:id", postApproval(resolved));
   app.get("/requests/:id", getRequest(resolved));
   app.get("/stats", getStats(resolved));
   app.use(internalError(resolved));
