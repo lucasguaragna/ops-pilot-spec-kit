@@ -4,6 +4,7 @@ import { FakeConversationStore } from "../testing/fake-conversation-store.ts";
 import { FakeEmbedder, scoredAgainst, unitVector } from "../testing/fake-embedder.ts";
 import { FakeMemoryStore } from "../testing/fake-memory-store.ts";
 import { learningTurn } from "../testing/learning-turns.ts";
+import { captureLogger } from "../testing/capture-logger.ts";
 import { BackgroundTasks } from "./background-tasks.ts";
 import { ScriptedChatModel, textTurn, toolCallTurn } from "../testing/scripted-chat-model.ts";
 import { NO_LEARNING } from "../testing/learning-turns.ts";
@@ -13,6 +14,7 @@ import { ChatReply, ErrorReply } from "./schemas.ts";
 import {
   closeServers,
   completed,
+  fakeRouter,
   fakeStrategy,
   postChat,
   settingsFor,
@@ -20,6 +22,12 @@ import {
 } from "../testing/test-server.ts";
 
 after(closeServers);
+
+/** The id differs per request; its own tests pin it. Every other field must still match. */
+function withoutRequestId(body: any): any {
+  const { requestId: _requestId, ...rest } = body;
+  return rest;
+}
 
 describe("POST /chat: successful runs", () => {
   it("runs react by default and replies 200 with answer, trace, and metrics", async () => {
@@ -31,13 +39,16 @@ describe("POST /chat: successful runs", () => {
     assert.equal(status, 200);
     assert.equal(json.answer, "Two alerts are firing.");
     assert.equal(json.stopReason, "completed");
-    assert.equal(json.trace.length, 3);
+    // The route event, then the strategy's three events.
+    assert.equal(json.trace.length, 4);
     assert.deepEqual(json.metrics, {
       llmCalls: 2,
-      latencyMs: 15,
+      // Measured around the whole graph, so it is not the strategy's own 15.
+      latencyMs: json.metrics.latencyMs,
       historyMessages: 0,
       recalledMemories: 0,
       promptTokens: null,
+      modelUsed: null,
       // A fake strategy declares no system prompt and the fake dependencies have no tools ("[]").
       contextBreakdown: { system: 0, tools: 1, history: 0, memories: 0, message: 6, total: 7 },
     });
@@ -78,7 +89,7 @@ describe("POST /chat: successful runs", () => {
   it("returns the real prompt tokens the strategy reported", async () => {
     const measured = fakeStrategy("react", {
       ...completed("Two alerts are firing."),
-      metrics: { llmCalls: 3, latencyMs: 15, promptTokens: 360 },
+      metrics: { llmCalls: 3, latencyMs: 15, promptTokens: 360, modelUsed: null },
     });
     const baseUrl = await startServer(settingsFor({ react: measured }));
 
@@ -115,7 +126,7 @@ describe("POST /chat: successful runs", () => {
       stopReason: "iteration_limit",
       answer: null,
       trace: [{ type: "thought", content: "still thinking" }],
-      metrics: { llmCalls: 10, latencyMs: 99, promptTokens: null },
+      metrics: { llmCalls: 10, latencyMs: 99, promptTokens: null, modelUsed: null },
     });
     const baseUrl = await startServer(settingsFor({ react: limited }));
 
@@ -124,7 +135,10 @@ describe("POST /chat: successful runs", () => {
     assert.equal(status, 200);
     assert.equal(json.answer, null);
     assert.equal(json.stopReason, "iteration_limit");
-    assert.deepEqual(json.trace, [{ type: "thought", content: "still thinking" }]);
+    assert.deepEqual(json.trace, [
+      { node: "router", type: "route", route: "react", source: "router", reason: "Test router" },
+      { node: "react", type: "thought", content: "still thinking" },
+    ]);
   });
 
   it("gives the strategy maxIterations 10", async () => {
@@ -192,7 +206,7 @@ describe("POST /chat: invalid requests", () => {
   const bad: [string, unknown, string][] = [
     ["missing message", { reflect: false }, "message"],
     ["blank message", { message: "   ", reflect: false }, "message"],
-    ["missing reflect", { message: "hi" }, "reflect"],
+    ["reflect with another strategy", { message: "hi", strategy: "react", reflect: true }, "reflect"],
     ["string reflect", { message: "hi", reflect: "true" }, "reflect"],
     ["numeric message", { message: 42, reflect: false }, "message"],
   ];
@@ -252,7 +266,7 @@ describe("POST /chat: unknown strategy", () => {
       assert.equal(status, 422);
       assert.equal(json.error, "unknown_strategy");
       assert.equal(json.strategy, name);
-      assert.deepEqual(json.knownStrategies, ["react", "plan-execute"]);
+      assert.deepEqual(json.knownStrategies, ["react", "plan-execute", "reflect"]);
     });
   }
 });
@@ -264,7 +278,7 @@ describe("POST /chat: run failures", () => {
       answer: null,
       error: { name: "Error", message: "Provider returned 503" },
       trace: [{ type: "thought", content: "trying" }],
-      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null },
+      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, modelUsed: null },
     });
     const baseUrl = await startServer(settingsFor({ react: failing }));
 
@@ -273,7 +287,10 @@ describe("POST /chat: run failures", () => {
     assert.equal(status, 502);
     assert.equal(json.error, "run_failed");
     assert.deepEqual(json.runError, { name: "Error", message: "The run failed; details are in the server log" });
-    assert.deepEqual(json.trace, [{ type: "thought", content: "trying" }]);
+    assert.deepEqual(json.trace, [
+      { node: "router", type: "route", route: "react", source: "router", reason: "Test router" },
+      { node: "react", type: "thought", content: "trying" },
+    ]);
   });
 
   it("replies 502 without a trace or a stack when the run throws", async () => {
@@ -305,7 +322,7 @@ describe("POST /chat: run failures", () => {
     const { status, json } = await postChat(baseUrl, validBody);
 
     assert.equal(status, 504);
-    assert.deepEqual(json, {
+    assert.deepEqual(withoutRequestId(json), {
       error: "timeout",
       message: "The run did not finish within 50 ms",
       timeoutMs: 50,
@@ -358,7 +375,7 @@ describe("POST /chat: conversations", () => {
     const { status, json } = await postChat(baseUrl, { ...validBody, conversationId: unknownId });
 
     assert.equal(status, 404);
-    assert.deepEqual(json, {
+    assert.deepEqual(withoutRequestId(json), {
       error: "conversation_not_found",
       message: `Conversation not found: ${unknownId}`,
       conversationId: unknownId,
@@ -449,8 +466,7 @@ describe("POST /chat: memory", () => {
     assert.match(react.calls[0]!.input, /\[memory 1\] The payments team owns the checkout service/);
   });
 
-  it("answers with the same body shape and learns the fact in the background (SC-006)", async (t) => {
-    t.mock.method(console, "log", () => {});
+  it("answers with the same body shape and learns the fact in the background (SC-006)", async () => {
     const LEARNED = "The engineer is on the payments team";
     const memories = new FakeMemoryStore({
       embedder: new FakeEmbedder({ [QUERY]: unitVector({ 0: 1 }), [LEARNED]: scoredAgainst(0, 0.6) }),
@@ -475,14 +491,15 @@ describe("POST /chat: memory", () => {
     await background.settled();
 
     assert.equal(status, 200);
-    assert.deepEqual(Object.keys(json).sort(), ["answer", "conversationId", "metrics", "stopReason", "trace"]);
+    assert.deepEqual(Object.keys(json).sort(), ["answer", "conversationId", "metrics", "requestId", "stopReason", "trace"]);
     const { contextBreakdown, ...counts } = json.metrics;
     assert.deepEqual(counts, {
       llmCalls: 2,
-      latencyMs: 15,
+      latencyMs: counts.latencyMs,
       historyMessages: 0,
       recalledMemories: 0,
       promptTokens: null,
+      modelUsed: null,
     });
     // With a userId the memory tools join the (empty) tool list, so the tools source is more than "[]".
     assert.ok(contextBreakdown.tools > 1);
@@ -500,18 +517,21 @@ describe("POST /chat: memory", () => {
     assert.equal(json.error, "invalid_body");
   });
 
-  it("answers 500 internal and logs the cause when recall fails", async (t) => {
-    const logged = t.mock.method(console, "error", () => {});
+  it("answers 500 internal and logs the cause when recall fails", async () => {
+    const { logger, events } = captureLogger();
     const memories = new FakeMemoryStore({ embedder: new FakeEmbedder({}, { failing: true }) });
     const react = fakeStrategy("react", completed("ok"));
-    const baseUrl = await startServer(settingsFor({ react }, { memories }));
+    const baseUrl = await startServer(settingsFor({ react }, { memories, logger }));
 
     const { status, json } = await postChat(baseUrl, { message: QUERY, reflect: false, userId: "oncall-a" });
 
     assert.equal(status, 500);
-    assert.deepEqual(json, { error: "internal", message: "Internal server error" });
+    assert.deepEqual(withoutRequestId(json), { error: "internal", message: "Internal server error" });
     assert.deepEqual(react.calls, []);
-    assert.match(String(logged.mock.calls[0]?.arguments[0]), /^Memory recall failed: Embedding failed: /);
+    const failed = events().filter((event) => event.event === "request_failed");
+    assert.equal(failed.length, 1);
+    assert.equal(failed[0]?.requestId, json.requestId);
+    assert.equal(failed[0]?.errorName, "EmbeddingError");
   });
 });
 
@@ -597,7 +617,7 @@ describe("POST /chat: history summary", () => {
             answer: null,
             error: { name: "Error", message: "tool failed" },
             trace: [{ type: "answer" as const, content: "partial" }],
-            metrics: { llmCalls: 1, latencyMs: 1, promptTokens: null },
+            metrics: { llmCalls: 1, latencyMs: 1, promptTokens: null, modelUsed: null },
           }
         : completed("ok"),
     );
@@ -618,5 +638,168 @@ describe("POST /chat: history summary", () => {
     assert.equal(next.status, 200);
     assert.ok((react.calls[1]?.input ?? "").startsWith("Summary of the earlier conversation"));
     assert.equal(model.calls, 1);
+  });
+});
+
+describe("POST /chat: the router decides", () => {
+  const strategies = () => ({
+    react: fakeStrategy("react", completed("from react")),
+    "plan-execute": fakeStrategy("plan-execute", completed("from plan")),
+  });
+  const decided = { route: "plan-execute", reason: "Several alerts", source: "router" } as const;
+
+  it("runs the strategy the router chose for a message alone, and counts the router's call", async () => {
+    const { react, ...rest } = strategies();
+    const router = fakeRouter(decided, 1);
+    const baseUrl = await startServer(settingsFor({ react, ...rest }, { createRouter: () => router }));
+
+    const { status, json } = await postChat(baseUrl, { message: "Open an incident for each alert" });
+
+    assert.equal(status, 200);
+    assert.equal(json.answer, "from plan");
+    assert.equal(react.calls.length, 0);
+    assert.equal(router.calls.length, 1);
+    assert.deepEqual(json.trace[0], { node: "router", type: "route", ...decided });
+    assert.equal(json.metrics.llmCalls, 1 + 2);
+    assert.ok(ChatReply.safeParse(json).success);
+  });
+
+  it("gives every trace event a node, in graph order, with the final answer on response", async () => {
+    const { json } = await postChat(
+      await startServer(settingsFor(strategies(), { createRouter: () => fakeRouter(decided) })),
+      { message: "hi" },
+    );
+
+    assert.deepEqual(
+      json.trace.map((event: { node: string }) => event.node),
+      ["router", "plan-execute", "plan-execute", "response"],
+    );
+    assert.equal(json.trace.filter((event: { type: string }) => event.type === "route").length, 1);
+  });
+
+  it("falls back to react, visibly, when the router fails", async () => {
+    const fallback = { route: "react", reason: "Router failed: invalid answer", source: "fallback" } as const;
+    const { status, json } = await postChat(
+      await startServer(settingsFor(strategies(), { createRouter: () => fakeRouter(fallback) })),
+      { message: "hi" },
+    );
+
+    assert.equal(status, 200);
+    assert.equal(json.answer, "from react");
+    assert.deepEqual(json.trace[0], { node: "router", type: "route", ...fallback });
+  });
+
+  it("puts node on every event of a 502 that carries a trace", async () => {
+    const failing = fakeStrategy("react", {
+      stopReason: "error",
+      answer: null,
+      error: { name: "Error", message: "x" },
+      trace: [{ type: "thought", content: "trying" }],
+      metrics: { llmCalls: 1, latencyMs: 1, promptTokens: null, modelUsed: null },
+    });
+    const { status, json } = await postChat(await startServer(settingsFor({ react: failing })), { message: "hi" });
+
+    assert.equal(status, 502);
+    assert.deepEqual(
+      json.trace.map((event: { node: string }) => event.node),
+      ["router", "react"],
+    );
+  });
+
+  it("puts the summarize event first, on the context node", async () => {
+    const store = new FakeConversationStore();
+    const id = store.create().id;
+    for (let index = 0; index < 16; index++) {
+      store.append(id, { role: index % 2 === 0 ? "user" : "assistant", content: `message ${index}` });
+    }
+    const model = new ScriptedChatModel([textTurn("- Decision: page payments"), NO_LEARNING]);
+    const baseUrl = await startServer(
+      settingsFor(strategies(), { conversations: store, createDependencies: () => ({ model, tools: [] }) }),
+    );
+
+    const { json } = await postChat(baseUrl, { message: "hi", conversationId: id });
+
+    assert.deepEqual(
+      json.trace.slice(0, 2).map((event: { node: string; type: string }) => `${event.node}/${event.type}`),
+      ["context/summarize", "router/route"],
+    );
+  });
+});
+
+describe("POST /chat: a forced route", () => {
+  const setup = () => {
+    const react = fakeStrategy("react", completed("from react"));
+    const planExecute = fakeStrategy("plan-execute", completed("from plan"));
+    const router = fakeRouter();
+    return { react, planExecute, router, settings: settingsFor({ react, "plan-execute": planExecute }, { createRouter: () => router }) };
+  };
+
+  it("runs the requested strategy as an override, with no router call and no extra model call", async () => {
+    const { planExecute, router, settings } = setup();
+    const { status, json } = await postChat(await startServer(settings), { message: "hi", strategy: "plan-execute" });
+
+    assert.equal(status, 200);
+    assert.equal(planExecute.calls.length, 1);
+    assert.equal(router.calls.length, 0);
+    assert.deepEqual(json.trace[0], {
+      node: "router",
+      type: "route",
+      route: "plan-execute",
+      source: "override",
+      reason: "Requested by the caller",
+    });
+    assert.equal(json.metrics.llmCalls, 2);
+  });
+
+  it("treats reflect: true as the reflect route", async () => {
+    const { react, router, settings } = setup();
+    const withCritic = {
+      ...settings,
+      createDependencies: () => ({
+        model: new ScriptedChatModel([toolCallTurn(VERDICT_TOOL_NAME, { approved: true, feedback: "backed" })]),
+        tools: [],
+      }),
+    };
+    const { status, json } = await postChat(await startServer(withCritic), { message: "hi", reflect: true });
+
+    assert.equal(status, 200);
+    assert.equal(react.calls.length, 1);
+    assert.equal(router.calls.length, 0);
+    assert.deepEqual(
+      [json.trace[0].route, json.trace[0].source],
+      ["reflect", "override"],
+    );
+    assert.ok(json.trace.some((event: { type: string }) => event.type === "critique"));
+  });
+
+  it("replies 400 for reflect: true with another strategy", async () => {
+    const { status, json } = await postChat(await startServer(setup().settings), {
+      message: "hi",
+      strategy: "react",
+      reflect: true,
+    });
+
+    assert.equal(status, 400);
+    assert.equal(json.error, "invalid_body");
+    assert.deepEqual(json.issues.map((issue: { path: unknown[] }) => issue.path), [["reflect"]]);
+  });
+
+  it("replies 422 for an unknown strategy and creates no conversation", async () => {
+    const store = new FakeConversationStore();
+    let created = 0;
+    const create = store.create.bind(store);
+    store.create = () => {
+      created += 1;
+      return create();
+    };
+    const { settings } = setup();
+    const { status, json } = await postChat(await startServer({ ...settings, conversations: store }), {
+      message: "hi",
+      strategy: "nope",
+    });
+
+    assert.equal(status, 422);
+    assert.deepEqual(json.knownStrategies, ["react", "plan-execute", "reflect"]);
+    assert.equal(created, 0);
   });
 });

@@ -80,6 +80,7 @@ Each feature has a folder in `specs/` with its spec, plan, tasks and contracts.
 | Learning reflector | After each completed reply with a `userId`, a background step learns at most one lasting fact from the message, never a one-off request or a secret; `forget_preference` forgets a fact by description | `009-learning-reflector` |
 | Context measurement | `metrics.promptTokens` is the real input token count the provider reported, and `metrics.contextBreakdown` estimates the starting context per source. `scripts/long-conversation.sh` prints both turn by turn | `010-context-measurement` |
 | History summarization | Messages that leave the 8-message window are merged into one short telegraphic summary stored in `conversation_summaries`. It is refreshed only on batch boundaries, never on every request, and a `summarize` trace event marks the request that refreshed it | `011-history-summarization` |
+| Unified graph | Every `POST /chat` request runs through one graph: `context`, `router`, one of `react` / `plan-execute` / `reflect`, then `response`. The router picks the strategy with one structured-output call (`route`, `reason`) and falls back to `react` if it fails; a `strategy` in the body skips it. Each trace event carries the `node` that produced it, and a `route` event says which strategy ran and who decided | `012-unified-graph` |
 
 ### Tools
 
@@ -116,11 +117,12 @@ npm ci
 cp .env.example .env
 ```
 
-Fill in `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` in `.env`. Never commit `.env`.
+Fill in `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` in `.env`. Add `OPENROUTER_MODEL_FALLBACK` if you want a second model (see [Model fallback](#model-fallback)). Never commit `.env`.
 
 | Variable | Used by | Default |
 | --- | --- | --- |
 | `OPENROUTER_API_KEY`, `OPENROUTER_MODEL` | HTTP API, `arena`, `bench` | none (required for those) |
+| `OPENROUTER_MODEL_FALLBACK` | HTTP API, `arena`, `bench` | none; optional. Empty, blank, or the same as `OPENROUTER_MODEL` means no fallback |
 | `OPSPILOT_DB` | every entry point | `./data/opspilot.db` (`data/` is gitignored) |
 | `PORT` | HTTP API | `3000` |
 | `HOST` | HTTP API | `127.0.0.1` |
@@ -144,6 +146,13 @@ The app, `arena` and the MCP server all read and change the database at `OPSPILO
 incidents persist between runs. Opening the store only adds missing seed rows. `npm run seed` is
 the destructive reset: it deletes every incident and restores the seeded records. Tests use
 `:memory:` or temporary directories and never touch `data/`.
+
+The request trace adds two tables to the same `OPSPILOT_DB` file, created on startup:
+
+- `requests`: one row per `/chat` request, with its outcome, HTTP status, route, metrics, and the full error message.
+- `trace_events`: that request's trace, one row per event, keyed by `position`.
+
+Rows are never updated or deleted.
 
 ### arena
 
@@ -193,8 +202,8 @@ Send `POST /chat` a JSON body, with the `content-type: application/json` header:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `message` | string | Required, not blank |
-| `reflect` | boolean | Required; `true` adds the critic |
-| `strategy` | string | Optional; `react` (default) or `plan-execute` |
+| `strategy` | string | Optional; `react`, `plan-execute` or `reflect` forces that route. Without it the router chooses |
+| `reflect` | boolean | Optional, default `false`; `true` is the same as `strategy: "reflect"`, and with another strategy it is a `400` |
 | `conversationId` | string (UUID) | Optional; continues that conversation. Without it a new one starts |
 | `userId` | string | Optional, 1 to 128 characters; recalls and saves that user's facts. Without it the run has no memory |
 
@@ -211,6 +220,7 @@ curl -s localhost:3000/chat -H 'content-type: application/json' \
 | 422 | `unknown_strategy` | Unknown `strategy`; `knownStrategies` lists the valid names |
 | 500 | `internal` | An unexpected error, including a memory recall that failed (the server logs `Memory recall failed: …`) |
 | 502 | `run_failed` | The run returned an error or threw. The message is fixed; the real error is in the server log |
+| 503 | `model_unavailable` | No model could answer: the primary failed after its retries and so did the fallback (or none is set). `runError.name` is the primary's error class. Try again later |
 | 504 | `timeout` | The run did not finish in 180 s and was cancelled |
 
 Every reply names its conversation in `conversationId`, and `metrics.historyMessages` says how many
@@ -224,6 +234,73 @@ curl -s localhost:3000/chat -H 'content-type: application/json' \
 Only a run that finishes with an answer is saved, so a failed or timed-out request leaves the
 history as it was and can be retried. Conversations live in the file at `OPSPILOT_DB` and survive a
 restart. The 502 and 504 replies also carry `conversationId`.
+
+### Request trace
+
+Every `/chat` reply carries the request id in the `X-Request-Id` response header and in the
+`requestId` body field, whatever its status. A client-sent `X-Request-Id` is ignored.
+
+`GET /requests/:id` returns the stored record for that id, with its trace ordered by `position`.
+Every `/chat` request is stored, including failed ones:
+
+```json
+{
+  "requestId": "6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90",
+  "conversationId": "0b7d…",
+  "route": "react",
+  "routeSource": "router",
+  "outcome": "completed",
+  "httpStatus": 200,
+  "startedAt": "2026-11-25T19:20:01.123Z",
+  "durationMs": 2310,
+  "error": null,
+  "metrics": { "llmCalls": 3, "latencyMs": 2280, "promptTokens": 1840, … },
+  "trace": [
+    { "position": 0, "node": "router", "type": "route", "route": "react", "reason": "…", "source": "router" },
+    { "position": 1, "node": "react", "type": "action", "tool": "list_alerts", "args": { "status": "firing" } },
+    …
+  ]
+}
+```
+
+- A malformed id gives 400: `{ "error": "invalid_params", "message": "The request id is invalid", "issues": [ … ] }`.
+- An unknown id gives 404: `{ "error": "request_not_found", "message": "Request not found: 6f1c…", "requestId": "6f1c…" }`.
+
+### JSON logs
+
+The HTTP app writes one JSON object per line to stdout. Every line has `at`, `level` (`info` or
+`error`), and `event`. The lines of a `/chat` request also carry its `requestId`. The events are:
+
+- `request_started`, `trace_event`, `request_finished`: the request, with one `trace_event` per trace event.
+- `run_failed`, `request_failed`, `request_store_failed`: failures.
+- `summary_stored`, `summary_failed`: history summaries.
+- `learning_saved`, `learning_duplicate`, `learning_skipped`, `learning_failed`: saved facts.
+
+An example `request_finished` line:
+
+```json
+{"at":"2026-11-25T19:20:03.415Z","level":"info","event":"request_finished","requestId":"6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90","conversationId":"0b7d…","outcome":"completed","httpStatus":200,"durationMs":2310,"route":"react","routeSource":"router","llmCalls":3,"promptTokens":1840,"modelUsed":"openai/gpt-4o-mini","traceEvents":4}
+```
+
+Log lines hold metadata only: names, ids, counts, timings, and statuses. They never hold message
+text, answers, tool args or results, error messages, or user ids. The full error message is stored
+only in the `requests` table; `GET /requests/:id` returns only its class name in `error`.
+
+### Model fallback
+
+Every model call goes through one factory. A call to `OPENROUTER_MODEL` that fails is retried once,
+then, when `OPENROUTER_MODEL_FALLBACK` is set, the same call goes to that model, which is also tried
+twice. Rate limits without a daily quota, server errors, and timeouts are retried; other client
+errors are not, and a cancelled request starts nothing new. The switch lasts one call: the next
+call tries the primary again.
+
+- Each switch adds a `fallback` event to the trace (`from`, `to`, and `error`, the class name of the
+  primary's error; never provider text). It sits under the `node` that made the call, before the
+  events of the fallback's answer.
+- `metrics.modelUsed` is the model of the last call that got an answer, and `metrics.llmCalls`
+  counts every request sent, retries and the fallback included.
+- When no model can answer, the reply is `503 model_unavailable` with the partial trace and metrics,
+  instead of a `502`.
 
 ### Semantic memory
 
@@ -392,7 +469,7 @@ validation steps are in [specs/006-mcp-server/quickstart.md](specs/006-mcp-serve
 | `src/index.ts` | HTTP entry point: opens the store, builds the model and tools, starts Express |
 | `src/http/` | Express app, `POST /chat` controller, service, schemas and reply mapper |
 | `src/mcp/` | MCP entry point (`server.ts`), server factory (`create-server.ts`) and stdout guard |
-| `src/agents/` | Strategies (`react`, `plan-and-execute`), reflection, model, LangChain tools and the strategy registry |
+| `src/agents/` | Strategies (`react`, `plan-and-execute`), reflection, model factory with retry and fallback (`model.ts`, `resilient-model.ts`), LangChain tools and the strategy registry |
 | `src/tools/` | Shared tool definitions used by both the agent and the MCP server |
 | `src/providers/` | Client for the public GitHub and Cloudflare status pages |
 | `src/store/` | `OpsStore` interface, SQLite and in-memory stores, seed data and the `seed` script |

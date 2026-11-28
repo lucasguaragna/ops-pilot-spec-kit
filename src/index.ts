@@ -8,6 +8,8 @@ import { localEmbedder } from "./memory/embeddings.ts";
 import { openMemoryStore } from "./memory/memory-store.ts";
 import { openConversationStore } from "./store/sqlite-conversation-store.ts";
 import { openOpsStore } from "./store/sqlite-ops-store.ts";
+import { openRequestStore } from "./store/sqlite-request-store.ts";
+import { stdoutLogger } from "./obs/logger.ts";
 
 const Port = z.coerce.number().int().positive().default(3000);
 
@@ -26,9 +28,11 @@ const host = process.env.HOST?.trim() || "127.0.0.1";
 let store;
 let conversations;
 let memories;
+let requests;
 try {
   store = openOpsStore();
   conversations = openConversationStore();
+  requests = openRequestStore();
   // Opening the store does not load the model; the first recall does.
   memories = openMemoryStore(process.env, { embedder: localEmbedder });
 } catch (error) {
@@ -42,6 +46,8 @@ const app = createApp({
   registry: strategyFactories,
   conversations,
   memories,
+  requests,
+  logger: stdoutLogger,
   createDependencies: () => ({
     model,
     tools: [...createTools(store)],

@@ -1,33 +1,57 @@
 import { z } from "zod";
-import { UserId } from "../domain/schemas.ts";
+import { RequestRecordObject, routeSourceMatchesRoute, routeSourceMatchesRouteIssue, UserId } from "../domain/schemas.ts";
+import { NODE_NAMES, ROUTES } from "../graph/routing.ts";
 
 export const ChatRequest = z.object({
   message: z.string().trim().min(1),
-  // Any string passes here; the registry decides whether the name exists (422, not 400).
-  strategy: z.string().default("react"),
-  reflect: z.boolean(),
+  // Any string passes here; the routes decide whether the name exists (422, not 400). Absent: the router decides.
+  strategy: z.string().optional(),
+  /** Alias of `strategy: "reflect"`; with any other strategy the body is a 400. */
+  reflect: z.boolean().optional().default(false),
   /** Continues an existing conversation; without it a new one starts. A malformed id is a 400. */
   conversationId: z.uuid().optional(),
   /** Whose memories to recall and save; without it the run has no memory. */
   userId: UserId.optional(),
+}).superRefine((request, context) => {
+  if (request.reflect && request.strategy !== undefined && request.strategy !== "reflect") {
+    context.addIssue({ code: "custom", path: ["reflect"], message: 'reflect: true only combines with strategy "reflect"' });
+  }
 });
 export type ChatRequest = z.infer<typeof ChatRequest>;
 
 const Count = z.number().int().nonnegative();
 
+const Node = z.enum(NODE_NAMES);
+
 export const TraceEventSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("thought"), content: z.string() }),
-  z.object({ type: z.literal("action"), tool: z.string(), args: z.record(z.string(), z.unknown()) }),
-  z.object({ type: z.literal("observation"), tool: z.string(), content: z.string() }),
-  z.object({ type: z.literal("plan"), steps: z.array(z.string()) }),
+  z.object({ node: Node, type: z.literal("thought"), content: z.string() }),
+  z.object({ node: Node, type: z.literal("action"), tool: z.string(), args: z.record(z.string(), z.unknown()) }),
+  z.object({ node: Node, type: z.literal("observation"), tool: z.string(), content: z.string() }),
+  z.object({ node: Node, type: z.literal("plan"), steps: z.array(z.string()) }),
   z.object({
+    node: Node,
     type: z.literal("critique"),
     approved: z.boolean(),
     fix: z.enum(["rerun", "rewrite"]).optional(),
     content: z.string(),
   }),
-  z.object({ type: z.literal("answer"), content: z.string() }),
-  z.object({ type: z.literal("summarize"), content: z.string(), absorbed: Count.min(1) }),
+  z.object({ node: Node, type: z.literal("answer"), content: z.string() }),
+  z.object({ node: Node, type: z.literal("summarize"), content: z.string(), absorbed: Count.min(1) }),
+  z.object({
+    node: Node,
+    type: z.literal("route"),
+    route: z.enum(ROUTES),
+    reason: z.string(),
+    source: z.enum(["router", "override", "fallback"]),
+  }),
+  z.object({
+    node: Node,
+    type: z.literal("fallback"),
+    from: z.string().min(1),
+    to: z.string().min(1),
+    /** A class name, never provider text. */
+    error: z.string().min(1),
+  }),
 ]);
 
 /** Estimated tokens of the starting context per source; the total is their sum. */
@@ -47,6 +71,8 @@ export const MetricsSchema = z.object({
   recalledMemories: Count,
   /** Real input tokens the provider reported over every model call of the run; null when none did. */
   promptTokens: Count.nullable(),
+  /** The model that answered the last finished call; null when no call did. */
+  modelUsed: z.string().min(1).nullable(),
   /** Estimates (characters / 4) of the starting context by source. HTTP-only, like historyMessages. */
   contextBreakdown: ContextBreakdownSchema,
 });
@@ -80,6 +106,14 @@ export const ErrorReply = z.discriminatedUnion("error", [
     metrics: MetricsSchema.optional(),
   }),
   z.object({
+    error: z.literal("model_unavailable"),
+    message: z.string(),
+    runError: z.object({ name: z.string(), message: z.string() }),
+    conversationId: z.string().min(1),
+    trace: z.array(TraceEventSchema).optional(),
+    metrics: MetricsSchema.optional(),
+  }),
+  z.object({
     error: z.literal("timeout"),
     message: z.string(),
     timeoutMs: z.number(),
@@ -90,6 +124,17 @@ export const ErrorReply = z.discriminatedUnion("error", [
 ]);
 export type ErrorReply = z.infer<typeof ErrorReply>;
 
+/** The id of one /chat request: it is also the X-Request-Id header of the reply. */
+export const RequestIdField = z.object({ requestId: z.uuid() });
+
+/** A 200 body of POST /chat: the reply plus the request id. */
+export const ChatReplyWithId = ChatReply.extend(RequestIdField.shape);
+export type ChatReplyWithId = z.infer<typeof ChatReplyWithId>;
+
+/** A non-200 body of POST /chat: any error reply plus the request id. */
+export const ChatErrorReply = ErrorReply.and(RequestIdField);
+export type ChatErrorReply = z.infer<typeof ChatErrorReply>;
+
 /** Flattens a ZodError into the issue shape of the 400 reply. Symbol keys become strings. */
 export function toIssues(error: z.ZodError): Issue[] {
   return error.issues.map((issue) => ({
@@ -97,3 +142,22 @@ export function toIssues(error: z.ZodError): Issue[] {
     message: issue.message,
   }));
 }
+
+/** The body of GET /requests/:id: the record plus its trace; each item is a trace event with its position. */
+export const RequestReply = RequestRecordObject.extend({
+  /**
+   * Only the error class name. The stored message stays in the database: the chat reply hid it
+   * (FR-011), so the lookup must not reveal it either. Strict, so a message can never slip through.
+   */
+  error: z.strictObject({ name: z.string() }).nullable(),
+  trace: z.array(z.object({ position: z.number().int().nonnegative() }).and(TraceEventSchema)),
+}).refine(routeSourceMatchesRoute, routeSourceMatchesRouteIssue);
+export type RequestReply = z.infer<typeof RequestReply>;
+
+/** The error bodies of GET /requests/:id. They carry no request id: a lookup has no context. */
+export const LookupErrorReply = z.discriminatedUnion("error", [
+  z.object({ error: z.literal("invalid_params"), message: z.string(), issues: z.array(Issue) }),
+  z.object({ error: z.literal("request_not_found"), message: z.string(), requestId: z.string() }),
+  z.object({ error: z.literal("internal"), message: z.string() }),
+]);
+export type LookupErrorReply = z.infer<typeof LookupErrorReply>;

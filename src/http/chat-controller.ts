@@ -1,5 +1,5 @@
 import type { RequestHandler } from "express";
-import { ConversationNotFoundError, EmbeddingError, UnknownStrategyError } from "../domain/errors.ts";
+import { ConversationNotFoundError, UnknownStrategyError } from "../domain/errors.ts";
 import {
   conversationNotFoundReply,
   failureOf,
@@ -8,12 +8,16 @@ import {
   type HttpReply,
 } from "./chat-reply.ts";
 import { runChat } from "./chat-service.ts";
-import { ChatReply, ChatRequest, ErrorReply, toIssues } from "./schemas.ts";
+import { requireRequestContext } from "./request-context.ts";
+import { recordRequest } from "./request-service.ts";
+import { ChatErrorReply, ChatReplyWithId, ChatRequest, ErrorReply, toIssues } from "./schemas.ts";
 import type { ResolvedSettings } from "./server.ts";
 
 export function postChat(settings: ResolvedSettings): RequestHandler {
   return async (req, res, next) => {
     try {
+      const context = requireRequestContext(res);
+      const { requestId } = context;
       const parsed = ChatRequest.safeParse(req.body);
       if (!parsed.success) {
         const body = ErrorReply.parse({
@@ -21,27 +25,41 @@ export function postChat(settings: ResolvedSettings): RequestHandler {
           message: "The request body is invalid",
           issues: toIssues(parsed.error),
         });
-        res.status(400).json(body);
+        const reply = ChatErrorReply.parse({ ...body, requestId });
+        recordRequest(settings, context, { status: 400, body: reply });
+        res.status(400).json(reply);
         return;
       }
       let reply: HttpReply;
+      let failure: { name: string; message: string } | undefined;
       try {
-        const outcome = await runChat(settings, parsed.data);
-        const failure = failureOf(outcome);
-        if (failure) console.error(`Run failed: ${failure.name}: ${failure.message}`);
+        const outcome = await runChat(settings, parsed.data, { requestId });
+        const runFailure = failureOf(outcome);
         reply = toHttpReply(outcome);
+        if (runFailure) {
+          failure = { name: runFailure.name, message: runFailure.message };
+          // Logged before the record, so it precedes the trace lines (contracts/log-lines.md).
+          settings.logger.log({
+            event: "run_failed",
+            requestId,
+            errorName: runFailure.name,
+            cause: runFailure.cause,
+            httpStatus: reply.status,
+          });
+        }
       } catch (error) {
         if (error instanceof UnknownStrategyError) reply = unknownStrategyReply(error);
         else if (error instanceof ConversationNotFoundError) reply = conversationNotFoundReply(error);
         else {
-          // The last-resort handler hides every detail from the client, so say here what failed.
-          if (error instanceof EmbeddingError) console.error(`Memory recall failed: ${error.message}`);
           throw error;
         }
       }
       // A reply that fails its own schema is a bug: it throws and becomes a 500 (FR-010).
       const { status, body } = reply;
-      res.status(status).json(status === 200 ? ChatReply.parse(body) : ErrorReply.parse(body));
+      const parsedBody =
+        status === 200 ? ChatReplyWithId.parse({ ...body, requestId }) : ChatErrorReply.parse({ ...body, requestId });
+      recordRequest(settings, context, { status, body: parsedBody }, failure);
+      res.status(status).json(parsedBody);
     } catch (error) {
       next(error);
     }

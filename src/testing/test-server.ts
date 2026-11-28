@@ -1,10 +1,13 @@
 import type { AddressInfo } from "node:net";
 import type { StrategyRegistry } from "../agents/index.ts";
-import type { ReasoningStrategy, RunOptions, RunResult } from "../domain/types.ts";
+import type { ReasoningStrategy, RouteDecision, RunOptions, RunResult } from "../domain/types.ts";
+import type { Router } from "../graph/router.ts";
 import { createApp, type AppSettings } from "../http/server.ts";
+import { silentLogger } from "./capture-logger.ts";
 import { FakeConversationStore } from "./fake-conversation-store.ts";
 import { FakeEmbedder } from "./fake-embedder.ts";
 import { FakeMemoryStore } from "./fake-memory-store.ts";
+import { FakeRequestStore } from "./fake-request-store.ts";
 import { NO_LEARNING } from "./learning-turns.ts";
 import { ScriptedChatModel } from "./scripted-chat-model.ts";
 
@@ -45,6 +48,26 @@ export function fakeStrategy(name: string, result: RunResult | (() => Promise<Ru
   };
 }
 
+export interface FakeRouter extends Router {
+  /** The input of each call, so a test can tell whether the router ran. */
+  calls: string[];
+}
+
+/** A router that always decides the same route and spends `llmCalls` calls (0 keeps metrics unchanged). */
+export function fakeRouter(
+  decision: RouteDecision = { route: "react", reason: "Test router", source: "router" },
+  llmCalls = 0,
+): FakeRouter {
+  const calls: string[] = [];
+  return {
+    calls,
+    async route(input) {
+      calls.push(input);
+      return { decision, llmCalls, promptTokens: null, switches: [], modelUsed: null };
+    },
+  };
+}
+
 export const completed = (answer: string): RunResult => ({
   stopReason: "completed",
   answer,
@@ -53,7 +76,7 @@ export const completed = (answer: string): RunResult => ({
     { type: "observation", tool: "list_alerts", content: "[]" },
     { type: "answer", content: answer },
   ],
-  metrics: { llmCalls: 2, latencyMs: 15, promptTokens: null },
+  metrics: { llmCalls: 2, latencyMs: 15, promptTokens: null, modelUsed: null },
 });
 
 /** App settings that serve the given strategies over fake stores and a model that learns nothing. */
@@ -66,10 +89,13 @@ export function settingsFor(
   );
   return {
     registry,
+    createRouter: () => fakeRouter(),
     // The fake strategies never call the model; only the learning step does, and it learns nothing.
     createDependencies: () => ({ model: new ScriptedChatModel([NO_LEARNING]), tools: [] }),
     conversations: new FakeConversationStore(),
     memories: new FakeMemoryStore({ embedder: new FakeEmbedder() }),
+    requests: new FakeRequestStore(),
+    logger: silentLogger,
     ...extra,
   };
 }
@@ -80,5 +106,25 @@ export async function postChat(baseUrl: string, body: unknown): Promise<{ status
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+  return { status: response.status, json: await response.json() };
+}
+
+/** Posts to /chat and also returns the response headers. A string body is sent as-is (e.g. invalid JSON). */
+export async function postChatRaw(
+  baseUrl: string,
+  body: unknown | string,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; headers: Headers; json: any }> {
+  const response = await fetch(`${baseUrl}/chat`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+  return { status: response.status, headers: response.headers, json: await response.json() };
+}
+
+/** Looks up a stored request with GET /requests/:id. */
+export async function getRequest(baseUrl: string, id: string): Promise<{ status: number; json: any }> {
+  const response = await fetch(`${baseUrl}/requests/${id}`);
   return { status: response.status, json: await response.json() };
 }

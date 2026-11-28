@@ -1,17 +1,18 @@
+import type { SummarizationStep } from "../agents/history-summarizer.ts";
 import type { LearningOutcome } from "../agents/learning-reflector.ts";
 import { toRunError } from "../agents/run-outcome.ts";
 import type { ContextBreakdown } from "../context/breakdown.ts";
-import { addPromptTokens } from "../context/tokens.ts";
-import type { ConversationNotFoundError, UnknownStrategyError } from "../domain/errors.ts";
+import { MODEL_UNAVAILABLE_ERROR_NAME, type ConversationNotFoundError, type UnknownStrategyError } from "../domain/errors.ts";
 import type { NewMessage } from "../domain/schemas.ts";
-import type { Metrics, RunError, RunResult, TraceEvent } from "../domain/types.ts";
+import type { LogEvent } from "../obs/logger.ts";
+import type { Metrics, NodeTraceEvent, RunError, RunResult } from "../domain/types.ts";
 // Type-only, so the import cycle with chat-service.ts disappears at run time.
 import type { TimedRun } from "./chat-service.ts";
 import type { ChatReply, ErrorReply } from "./schemas.ts";
 
 /** What happened to the run itself. */
 export type RunOutcome =
-  | { kind: "result"; result: RunResult }
+  | { kind: "result"; result: RunResult<NodeTraceEvent> }
   | { kind: "thrown"; error: unknown }
   | { kind: "timeout"; timeoutMs: number };
 
@@ -31,6 +32,8 @@ export type ChatOutcome = RunOutcome & {
   context: ContextBreakdown;
 };
 
+export type { SummarizationStep };
+
 /** The context counts every reply with metrics reports. */
 const contextMetrics = (outcome: ChatOutcome) => ({
   historyMessages: outcome.conversation.historyMessages,
@@ -38,53 +41,6 @@ const contextMetrics = (outcome: ChatOutcome) => ({
   contextBreakdown: outcome.context,
 });
 
-/**
- * What the summarization step did in one request. A failure is a value, not a throw: it never fails
- * the request. `llmCalls` and `promptTokens` are what the step spent, stored or not, because the
- * calls were paid for either way.
- */
-export type SummarizationStep =
-  | {
-      kind: "stored";
-      summary: string;
-      /** `renderSummary(summary)`: exactly what the agent reads. */
-      rendered: string;
-      /** How many messages this summarization added to the coverage. */
-      absorbed: number;
-      droppedSecrets: number;
-      llmCalls: number;
-      promptTokens: number | null;
-    }
-  | {
-      kind: "failed";
-      reason: "thrown" | "timeout" | "empty" | "conflict";
-      /** The error of a `thrown` step; unset for the other reasons. */
-      error?: unknown;
-      llmCalls: number;
-      promptTokens: number | null;
-    }
-  | { kind: "not_due" };
-
-/**
- * Pure: puts the summarization step into the run's outcome. Its calls and tokens join the metrics,
- * stored or failed. A stored step also puts a `summarize` event first in the trace, so the engineer
- * sees which request refreshed the summary. A run that threw or timed out has no trace or metrics
- * in its reply, so it passes through unchanged.
- */
-export function withSummarization(outcome: RunOutcome, step: SummarizationStep): RunOutcome {
-  if (step.kind === "not_due" || outcome.kind !== "result") return outcome;
-  const { result } = outcome;
-  const metrics = {
-    ...result.metrics,
-    llmCalls: result.metrics.llmCalls + step.llmCalls,
-    promptTokens: addPromptTokens(result.metrics.promptTokens, step.promptTokens),
-  };
-  const trace: TraceEvent[] =
-    step.kind === "stored"
-      ? [{ type: "summarize", content: step.rendered, absorbed: step.absorbed }, ...result.trace]
-      : result.trace;
-  return { kind: "result", result: { ...result, trace, metrics } };
-}
 
 export interface HttpReply {
   status: number;
@@ -93,12 +49,13 @@ export interface HttpReply {
 
 const RUN_FAILED_MESSAGE = "The run stopped with an error";
 const RUN_ERROR_MESSAGE = "The run failed; details are in the server log";
+const MODEL_UNAVAILABLE_MESSAGE = "No model could answer; try again later";
 
 /** The error text can come from the model provider, so only its class name reaches the client. */
 function runFailed(
   runError: RunError,
   outcome: ChatOutcome,
-  partial?: { trace: TraceEvent[]; metrics: Metrics },
+  partial?: { trace: NodeTraceEvent[]; metrics: Metrics },
 ): HttpReply {
   return {
     status: 502,
@@ -115,7 +72,33 @@ function runFailed(
   };
 }
 
-/** The error behind a 502, for the server log; undefined when the outcome is not a failure. */
+/**
+ * The 503: every model a call may use failed. Like `runFailed`, the body names only an error class,
+ * here the one the primary model ended with, never provider text.
+ */
+function modelUnavailable(
+  runError: RunError,
+  outcome: ChatOutcome,
+  partial?: { trace: NodeTraceEvent[]; metrics: Metrics },
+): HttpReply {
+  return {
+    status: 503,
+    body: {
+      error: "model_unavailable",
+      message: MODEL_UNAVAILABLE_MESSAGE,
+      runError: { name: runError.cause ?? "Error", message: RUN_ERROR_MESSAGE },
+      conversationId: outcome.conversation.id,
+      ...(partial && {
+        trace: partial.trace,
+        metrics: { ...partial.metrics, ...contextMetrics(outcome) },
+      }),
+    },
+  };
+}
+
+const isModelUnavailable = (runError: RunError) => runError.name === MODEL_UNAVAILABLE_ERROR_NAME;
+
+/** The error behind a 502 or 503, for the server log; undefined when the outcome is not a failure. */
 export function failureOf(outcome: RunOutcome): RunError | undefined {
   if (outcome.kind === "thrown") return toRunError(outcome.error);
   if (outcome.kind === "result" && outcome.result.stopReason === "error") return outcome.result.error;
@@ -130,7 +113,9 @@ export function toHttpReply(outcome: ChatOutcome): HttpReply {
       const { result } = outcome;
       if (result.stopReason === "error") {
         const { trace, metrics } = result;
-        return runFailed(result.error, outcome, { trace, metrics });
+        return isModelUnavailable(result.error)
+          ? modelUnavailable(result.error, outcome, { trace, metrics })
+          : runFailed(result.error, outcome, { trace, metrics });
       }
       return {
         status: 200,
@@ -143,8 +128,10 @@ export function toHttpReply(outcome: ChatOutcome): HttpReply {
         },
       };
     }
-    case "thrown":
-      return runFailed(toRunError(outcome.error), outcome);
+    case "thrown": {
+      const runError = toRunError(outcome.error);
+      return isModelUnavailable(runError) ? modelUnavailable(runError, outcome) : runFailed(runError, outcome);
+    }
     case "timeout":
       return {
         status: 504,
@@ -197,70 +184,69 @@ export function shouldLearn(userId: string | undefined, outcome: RunOutcome): bo
   return userId !== undefined && outcome.kind === "result" && outcome.result.stopReason === "completed";
 }
 
-export interface LogLine {
-  stream: "log" | "warn" | "error";
-  line: string;
-}
+/** The class name of a thrown value, or undefined when it is not an Error. Never its message. */
+const errorNameOf = (error: unknown): string | undefined => (error instanceof Error ? error.name : undefined);
 
 /**
- * Pure: the log line for one learning step, or undefined when there is nothing to say. A fact the
- * step did not save may hold a secret, so no line ever carries fact text. `timeoutMs` is passed in
- * because the timeout case of `TimedRun` carries no duration.
+ * Pure: the log event for one learning step, or undefined when there is nothing to say. Carries
+ * only contract fields: never fact text, error text, or the user id.
  */
-export function learningLogLine(
-  userId: string,
-  timed: TimedRun<LearningOutcome>,
-  timeoutMs: number,
-): LogLine | undefined {
+export function learningLogEvent(requestId: string, timed: TimedRun<LearningOutcome>, timeoutMs: number): LogEvent | undefined {
   switch (timed.kind) {
     case "timeout":
-      return { stream: "error", line: `Learning timed out after ${timeoutMs} ms for ${userId}` };
+      return { event: "learning_failed", requestId, reason: "timeout", timeoutMs };
     case "thrown": {
-      const { error } = timed;
-      const cause = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-      return { stream: "error", line: `Learning failed for ${userId}: ${cause}` };
+      const errorName = errorNameOf(timed.error);
+      return { event: "learning_failed", requestId, reason: "thrown", ...(errorName !== undefined && { errorName }) };
     }
     case "done": {
       const outcome = timed.value;
       switch (outcome.kind) {
         case "saved":
-          return { stream: "log", line: `Learned [memory ${outcome.memory.id}] for ${userId}` };
+          return { event: "learning_saved", requestId, memoryId: String(outcome.memory.id) };
         case "duplicate":
-          return { stream: "log", line: `Learning already known as [memory ${outcome.memory.id}] for ${userId}` };
+          return { event: "learning_duplicate", requestId, memoryId: String(outcome.memory.id) };
         case "skipped":
           return outcome.reason === "no_learning"
             ? undefined
-            : { stream: "warn", line: `Learning skipped for ${userId}: ${outcome.reason}` };
+            : { event: "learning_skipped", requestId, reason: outcome.reason };
       }
     }
   }
 }
 
 /**
- * Pure: the log line for one summarization step, or undefined when there is nothing to say. Items
- * may hold anything the conversation said, so no line ever carries item text. `timeoutMs` is passed
- * in because a failed step carries no duration.
+ * Pure: the log event for one summarization step, or undefined when there is nothing to say.
+ * Carries only contract fields: never item text or error text.
  */
-export function summaryLogLine(conversationId: string, step: SummarizationStep, timeoutMs: number): LogLine | undefined {
+export function summaryLogEvent(
+  requestId: string,
+  conversationId: string,
+  step: SummarizationStep,
+  timeoutMs: number,
+): LogEvent | undefined {
   switch (step.kind) {
     case "not_due":
       return undefined;
-    case "stored": {
-      const secrets = step.droppedSecrets > 0 ? `, ${step.droppedSecrets} lines dropped as secrets` : "";
-      return { stream: "log", line: `Summarized ${step.absorbed} messages for conversation ${conversationId}${secrets}` };
-    }
+    case "stored":
+      return { event: "summary_stored", requestId, conversationId, absorbed: step.absorbed, droppedSecrets: step.droppedSecrets };
     case "failed":
       switch (step.reason) {
         case "timeout":
-          return { stream: "error", line: `Summary timed out after ${timeoutMs} ms for conversation ${conversationId}` };
+          return { event: "summary_failed", requestId, conversationId, reason: "timeout", timeoutMs };
         case "thrown": {
-          const { error } = step;
-          const cause = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-          return { stream: "error", line: `Summary failed for conversation ${conversationId}: ${cause}` };
+          const errorName = errorNameOf(step.error);
+          return {
+            event: "summary_failed",
+            requestId,
+            conversationId,
+            reason: "thrown",
+            ...(errorName !== undefined && { errorName }),
+          };
         }
         case "empty":
         case "conflict":
-          return { stream: "warn", line: `Summary skipped for conversation ${conversationId}: ${step.reason}` };
+          return { event: "summary_failed", requestId, conversationId, reason: step.reason };
       }
   }
 }

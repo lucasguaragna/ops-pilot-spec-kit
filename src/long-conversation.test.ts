@@ -46,7 +46,7 @@ const lines = (run: ScriptRun) => run.stdout.split("\n").filter((line) => line !
 
 const withTokens = (promptTokens: number | null): RunResult => ({
   ...completed("ok"),
-  metrics: { llmCalls: 1, latencyMs: 1, promptTokens },
+  metrics: { llmCalls: 1, latencyMs: 1, promptTokens, modelUsed: null },
 });
 
 const failed: RunResult = {
@@ -54,7 +54,7 @@ const failed: RunResult = {
   answer: null,
   error: { name: "Error", message: "Provider returned 503" },
   trace: [],
-  metrics: { llmCalls: 1, latencyMs: 1, promptTokens: 40 },
+  metrics: { llmCalls: 1, latencyMs: 1, promptTokens: 40, modelUsed: null },
 };
 
 /** A react strategy that answers each call from a list, repeating the last, and records its inputs. */
@@ -115,9 +115,7 @@ describe("scripts/long-conversation.sh", { skip: !hasTools && "needs bash, curl,
     assert.equal(lines(run)[0], "turn 1 | promptTokens n/a | history 0 (0 messages)");
   });
 
-  it("prints the error code of a 502 turn and carries on (US3-AS2)", async (t) => {
-    // The server logs the failed run; keep that line out of the test report.
-    t.mock.method(console, "error", () => {});
+  it("prints the error code of a 502 turn and carries on (US3-AS2)", async () => {
     const react = turnByTurn([ok(1000), async () => failed, ok(1000)]);
     const baseUrl = await startServer(settingsFor({ react }));
 

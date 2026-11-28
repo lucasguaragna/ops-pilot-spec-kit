@@ -3,7 +3,28 @@ import { describe, it } from "node:test";
 import type { RunResult } from "../domain/types.ts";
 import { formatEvent, formatMetrics, formatResult } from "./format.ts";
 
+describe("formatEvent: node", () => {
+  it("prints the node first when the event has one", () => {
+    assert.equal(
+      formatEvent({ node: "plan-execute", type: "action", tool: "list_alerts", args: {} }),
+      "plan-execute | [action] list_alerts {}",
+    );
+    assert.equal(formatEvent({ node: "response", type: "answer", content: "done" }), "response | [answer] done");
+  });
+
+  it("prints an event without a node exactly as before (arena and bench)", () => {
+    assert.equal(formatEvent({ type: "answer", content: "done" }), "[answer] done");
+  });
+});
+
 describe("formatEvent", () => {
+  it("formats a route event with its source and reason", () => {
+    assert.equal(
+      formatEvent({ type: "route", route: "plan-execute", source: "router", reason: "Several steps" }),
+      "[route] plan-execute (router): Several steps",
+    );
+  });
+
   it("formats each event type", () => {
     assert.equal(formatEvent({ type: "thought", content: "Check alerts" }), "[thought] Check alerts");
     assert.equal(
@@ -46,12 +67,12 @@ describe("formatEvent: summarize", () => {
 
 describe("formatMetrics", () => {
   it("prints LLM calls and latency", () => {
-    assert.equal(formatMetrics({ llmCalls: 3, latencyMs: 120, promptTokens: null }), "llmCalls: 3 | latencyMs: 120");
+    assert.equal(formatMetrics({ llmCalls: 3, latencyMs: 120, promptTokens: null, modelUsed: null }), "llmCalls: 3 | latencyMs: 120");
   });
 });
 
 describe("formatResult", () => {
-  const metrics = { llmCalls: 2, latencyMs: 50, promptTokens: null };
+  const metrics = { llmCalls: 2, latencyMs: 50, promptTokens: null, modelUsed: null };
 
   it("prints name, trace, answer, stop reason, and metrics in order", () => {
     const result: RunResult = {

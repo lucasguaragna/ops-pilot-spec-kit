@@ -9,11 +9,12 @@ info:
 
     ## What the API does
 
-    The API has a single endpoint, `POST /chat`. The caller sends one message in natural language,
-    for example "Which alerts are firing?" or "Open a sev2 incident for the catalog service". The
-    server picks a reasoning strategy, runs the agent, and replies with the final answer plus a
-    **trace** of every step the agent took. The call is synchronous: the reply comes when the run
-    ends, which can take from a few seconds to more than a minute with free models.
+    The API has two endpoints. `POST /chat` takes one message in natural language, for example
+    "Which alerts are firing?" or "Open a sev2 incident for the catalog service". The server picks a
+    reasoning strategy, runs the agent, and replies with the final answer plus a **trace** of every
+    step the agent took. The call is synchronous: the reply comes when the run ends, which can take
+    from a few seconds to more than a minute with free models. `GET /requests/{id}` reads the record
+    and trace of a past `/chat` request, by the `requestId` the reply carried.
 
     ## What the agent can do
 
@@ -68,7 +69,7 @@ info:
     ```sh
     npm run dev
     curl -s localhost:3000/chat -H 'content-type: application/json' \
-      -d '{"message":"Which alerts are firing?","reflect":false}'
+      -d '{"message":"Which alerts are firing?"}'
     ```
 
     The `content-type: application/json` header is required. Without it the body is not read and the
@@ -81,6 +82,8 @@ servers:
 tags:
   - name: Chat
     description: Talk to the on-call agent.
+  - name: Requests
+    description: Read the record and trace of a past chat request.
 
 paths:
   /chat:
@@ -96,10 +99,13 @@ paths:
         **What happens on a call**
 
         1. The body is validated (`400` if invalid, including a `conversationId` that is not a UUID).
-        2. The `strategy` name is looked up (`422` if unknown).
+        2. A `strategy` name, if sent, is looked up (`422` if unknown). Without one, the router chooses
+           the strategy later, inside the run.
         3. If there is a `conversationId`, its last 12 messages are loaded (`404` if it does not
            exist); otherwise a new conversation is created.
-        4. If `reflect` is `true`, the strategy is wrapped with the critic.
+        4. The run goes through the production graph: `context`, `router` (skipped when `strategy` or
+           `reflect: true` forces a route), the chosen strategy (`react`, `plan-execute` or
+           `reflect`), and `response`.
         5. The agent runs for at most 180 seconds, with the history ahead of the message. If it is
            still running, it is cancelled and the reply is `504`; no model or tool call starts after
            that.
@@ -108,6 +114,10 @@ paths:
 
         **Side effects:** the agent may open or resolve incidents. Calling this endpoint twice with the
         same request can create two incidents; the endpoint is **not idempotent**.
+
+        **Request id:** every reply, whatever its status, carries a `requestId` in the body and the
+        same value in the `X-Request-Id` header. A client-sent `X-Request-Id` is ignored. Use the id
+        with `GET /requests/{id}` to read the record of the request.
 
         **Reading the reply:** `conversationId` names the conversation, for the next request. `answer` is the final text. `trace` shows how the agent got there (which
         tools it called, with which arguments, what they returned, and what the critic said), so a
@@ -121,28 +131,24 @@ paths:
               $ref: '#/components/schemas/ChatRequest'
             examples:
               listAlerts:
-                summary: A read-only question with the default strategy
+                summary: A read-only question; the router chooses the strategy
                 value:
                   message: Which alerts are firing?
-                  reflect: false
               openIncidentWithReflection:
-                summary: A write request, checked by the critic
+                summary: A write request, checked by the critic (the reflect route)
                 value:
                   message: Open a sev2 incident for the catalog service
-                  strategy: react
                   reflect: true
               followUp:
                 summary: A follow-up in a conversation that already has an exchange
                 value:
                   message: Open an incident for the worst one
-                  reflect: false
                   conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
               multiStep:
                 summary: Several ordered steps with the planner
                 value:
                   message: Open an incident for the oldest firing alert and tell me how many alerts are still firing
                   strategy: plan-execute
-                  reflect: true
       responses:
         '200':
           description: |
@@ -151,14 +157,18 @@ paths:
             - `completed`: the agent produced a final answer.
             - `iteration_limit`: the agent used all its steps (10 by default) without answering.
               `answer` is `null`; read `trace` to see what it did.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ChatReply'
+                $ref: '#/components/schemas/ChatReplyWithId'
               examples:
                 completed:
                   summary: Read-only question answered
                   value:
+                    requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                     conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
                     answer: 'Two alerts are firing: ALT-001 (checkout-api, high) and ALT-002 (payments-worker, critical).'
                     stopReason: completed
@@ -176,9 +186,14 @@ paths:
                       llmCalls: 2
                       latencyMs: 1840
                       historyMessages: 0
+                      recalledMemories: 0
+                      promptTokens: 1210
+                      modelUsed: openai/gpt-4o-mini
+                      contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 }
                 reflected:
                   summary: With reflection, the critic rejected the first answer
                   value:
+                    requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                     conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
                     answer: 'Incident INC-001 opened for catalog-api with severity high; the request asked for sev 2.'
                     stopReason: completed
@@ -207,9 +222,14 @@ paths:
                       llmCalls: 6
                       latencyMs: 80840
                       historyMessages: 2
+                      recalledMemories: 0
+                      promptTokens: 6920
+                      modelUsed: openai/gpt-4o-mini
+                      contextBreakdown: { system: 210, tools: 380, history: 40, memories: 0, message: 9, total: 639 }
                 iterationLimit:
                   summary: The agent ran out of steps
                   value:
+                    requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                     conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
                     answer: null
                     stopReason: iteration_limit
@@ -222,30 +242,41 @@ paths:
                       llmCalls: 10
                       latencyMs: 41200
                       historyMessages: 4
+                      recalledMemories: 0
+                      promptTokens: 9800
+                      modelUsed: openai/gpt-4o-mini
+                      contextBreakdown: { system: 210, tools: 380, history: 80, memories: 0, message: 9, total: 679 }
         '400':
           description: |
             The body is not valid. Nothing ran. `issues` lists each problem with the path of the
             field. This also happens when the `content-type: application/json` header is missing
             (the body is then never read) and when the body is not valid JSON (`issues[0].path` is
             empty).
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/InvalidBodyError'
+                allOf:
+                  - $ref: '#/components/schemas/InvalidBodyError'
+                  - $ref: '#/components/schemas/RequestIdField'
               examples:
                 missingFields:
-                  summary: Blank message and missing reflect
+                  summary: Blank message and reflect with another strategy
                   value:
+                    requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                     error: invalid_body
                     message: The request body is invalid
                     issues:
                       - path: [message]
                         message: 'Too small: expected string to have >=1 characters'
                       - path: [reflect]
-                        message: 'Invalid input: expected boolean, received undefined'
+                        message: 'reflect: true only combines with strategy "reflect"'
                 notJson:
                   summary: Body is not JSON
                   value:
+                    requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                     error: invalid_body
                     message: The request body is invalid
                     issues:
@@ -255,11 +286,17 @@ paths:
           description: |
             `conversationId` is a well-formed UUID but names no conversation. The agent does not run
             and nothing is created or saved. Omit the field to start a new conversation.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ConversationNotFoundError'
+                allOf:
+                  - $ref: '#/components/schemas/ConversationNotFoundError'
+                  - $ref: '#/components/schemas/RequestIdField'
               example:
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                 error: conversation_not_found
                 message: 'Conversation not found: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10'
                 conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
@@ -267,24 +304,36 @@ paths:
           description: |
             The body is well formed but `strategy` is not a known name. Names are case sensitive
             (`React` is unknown). Nothing ran. `knownStrategies` lists the valid names.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/UnknownStrategyError'
+                allOf:
+                  - $ref: '#/components/schemas/UnknownStrategyError'
+                  - $ref: '#/components/schemas/RequestIdField'
               example:
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                 error: unknown_strategy
-                message: 'Unknown strategy "chain-of-thought". Known: react, plan-execute'
+                message: 'Unknown strategy "chain-of-thought". Known: react, plan-execute, reflect'
                 strategy: chain-of-thought
                 knownStrategies: [react, plan-execute]
         '500':
           description: |
             Unexpected server error. This is a bug, not a caller mistake. The message is generic;
             the details are in the server log.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/InternalError'
+                allOf:
+                  - $ref: '#/components/schemas/InternalError'
+                  - $ref: '#/components/schemas/RequestIdField'
               example:
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                 error: internal
                 message: Internal server error
         '502':
@@ -295,14 +344,20 @@ paths:
             error is in the server log. `trace` and `metrics` are present when the strategy returned
             a result with an error and absent when it threw. `conversationId` is always present, so the
             caller can retry in the same conversation; nothing was saved to it.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/RunFailedError'
+                allOf:
+                  - $ref: '#/components/schemas/RunFailedError'
+                  - $ref: '#/components/schemas/RequestIdField'
               examples:
                 withTrace:
                   summary: Strategy returned an error result
                   value:
+                    requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                     error: run_failed
                     message: The run stopped with an error
                     runError:
@@ -318,36 +373,182 @@ paths:
                       llmCalls: 1
                       latencyMs: 320
                       historyMessages: 0
+                      recalledMemories: 0
+                      promptTokens: null
+                      modelUsed: null
+                      contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 }
                 thrown:
                   summary: Strategy threw
                   value:
+                    requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                     error: run_failed
                     message: The run stopped with an error
                     runError:
                       name: TypeError
                       message: The run failed; details are in the server log
                     conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
+        '503':
+          description: |
+            No model could answer: the primary model failed after its retries and so did the
+            fallback (or none is set). `runError.name` is the class name of the error the primary
+            model ended with. Try again later; nothing was saved to the conversation.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ModelUnavailableError'
+                  - $ref: '#/components/schemas/RequestIdField'
+              example:
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
+                error: model_unavailable
+                message: No model could answer; try again later
+                runError:
+                  name: RateLimitError
+                  message: The run failed; details are in the server log
+                conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
+                trace:
+                  - node: router
+                    type: fallback
+                    from: primary/model:free
+                    to: backup/model:free
+                    error: RateLimitError
         '504':
           description: |
             The run did not finish within `timeoutMs` (180000 by default) and was cancelled. No
             further model or tool call starts after this reply. A tool that was already running may
             have completed its change, so there is no trace in this reply; check the data before
             retrying. `conversationId` is present; nothing was saved to the conversation.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TimeoutError'
+                allOf:
+                  - $ref: '#/components/schemas/TimeoutError'
+                  - $ref: '#/components/schemas/RequestIdField'
               example:
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
                 error: timeout
                 message: The run did not finish within 180000 ms
                 timeoutMs: 180000
                 conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
 
+  /requests/{id}:
+    get:
+      tags: [Requests]
+      operationId: getRequest
+      summary: Read the record and trace of one past chat request
+      description: |
+        Returns what a `POST /chat` request recorded: its route and how it was chosen, its outcome
+        and HTTP status, its timing, its error (if any), its metrics, and its trace. The `requestId`
+        comes from the body or the `X-Request-Id` header of that chat reply.
+
+        A lookup is not a chat request, so its errors carry no `requestId`.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The `requestId` of a chat request.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The record of the request, with its trace ordered by `position`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestReply'
+              example:
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
+                conversationId: 0b7d4e2a-61f3-4c8b-a9d0-3e7f1b2c5d84
+                route: react
+                routeSource: router
+                outcome: completed
+                httpStatus: 200
+                startedAt: '2026-11-25T19:20:01.123Z'
+                durationMs: 2310
+                error: null
+                metrics:
+                  llmCalls: 3
+                  latencyMs: 2280
+                  historyMessages: 0
+                  recalledMemories: 0
+                  promptTokens: 1840
+                  modelUsed: openai/gpt-4o-mini
+                  contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 }
+                trace:
+                  - position: 0
+                    node: router
+                    type: route
+                    route: react
+                    reason: Read-only question about alerts
+                    source: router
+                  - position: 1
+                    node: react
+                    type: action
+                    tool: list_alerts
+                    args:
+                      status: firing
+                  - position: 2
+                    node: react
+                    type: observation
+                    tool: list_alerts
+                    content: '[...]'
+                  - position: 3
+                    node: response
+                    type: answer
+                    content: Two alerts are firing.
+        '400':
+          description: The id is not a UUID. `issues[0].path` is `["id"]`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InvalidParamsError'
+              example:
+                error: invalid_params
+                message: The request id is invalid
+                issues:
+                  - path: [id]
+                    message: Invalid UUID
+        '404':
+          description: The id is a UUID but names no recorded request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RequestNotFoundError'
+              example:
+                error: request_not_found
+                message: 'Request not found: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90'
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
+        '500':
+          description: Unexpected server error. The details are in the server log.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InternalError'
+              example:
+                error: internal
+                message: Internal server error
+
 components:
+  headers:
+    XRequestId:
+      description: |
+        The id of this request, a UUID. The server sets it before it reads the body, so it is on every
+        status. A client-sent `X-Request-Id` is ignored. The same value is the body's `requestId`.
+      schema:
+        type: string
+        format: uuid
+
   schemas:
     ChatRequest:
       type: object
-      required: [message, reflect]
+      required: [message]
       additionalProperties: true
       description: What to ask and how to process it. Unknown fields are ignored.
       properties:
@@ -361,16 +562,18 @@ components:
             - Which alerts are firing?
         strategy:
           type: string
-          default: react
           description: |
-            Reasoning strategy. Any string is accepted by the body check, but only the names in the
-            enum are known; other names get `422`.
-          enum: [react, plan-execute]
+            Optional. Forces a route (an override) and skips the router. Any string is accepted by the
+            body check, but only the names in the enum are known; other names get `422`. Without it,
+            the router chooses the strategy.
+          enum: [react, plan-execute, reflect]
         reflect:
           type: boolean
+          default: false
           description: |
-            Required, with no default, so the caller always chooses. `true` adds the critic, which
-            improves answer accuracy at the cost of more model calls and more time.
+            Optional. `true` is the same as `strategy: reflect` (ReAct plus the critic, which improves
+            answer accuracy at the cost of more model calls and more time). Together with any other
+            `strategy` it is a `400`.
         conversationId:
           type: string
           format: uuid
@@ -378,6 +581,15 @@ components:
             Optional. Continues that conversation, so the agent sees its last 12 messages. Omit it to
             start a new conversation. A value that is not a UUID gets `400`; a UUID that names no
             conversation gets `404`.
+
+    RequestIdField:
+      type: object
+      required: [requestId]
+      description: The id of a chat request. The same value as the `X-Request-Id` header.
+      properties:
+        requestId:
+          type: string
+          format: uuid
 
     ChatReply:
       type: object
@@ -402,6 +614,12 @@ components:
         metrics:
           $ref: '#/components/schemas/Metrics'
 
+    ChatReplyWithId:
+      description: "The 200 body of `POST /chat`: the reply plus the request id."
+      allOf:
+        - $ref: '#/components/schemas/ChatReply'
+        - $ref: '#/components/schemas/RequestIdField'
+
     TraceEvent:
       description: |
         One step of a run. The `type` field says which kind:
@@ -410,9 +628,17 @@ components:
         - `action`: the agent calls a tool with `args`.
         - `observation`: what the tool returned (a JSON string, or `Error: ...` text).
         - `plan`: the list of steps (`plan-execute` only).
-        - `critique`: the critic's verdict (only with `reflect: true`).
+        - `route`: which strategy runs, why, and who decided (`source`: `router`, `override` or
+          `fallback`). Exactly one per reply, from the `router` node.
+        - `critique`: the critic's verdict (only on the `reflect` route).
+        - `fallback`: one model call went from the primary model to the fallback model (`from`, `to`,
+          and `error`, the class name of the error that ended the primary attempts). It comes before
+          the events of the fallback model's answer. Absent when no call fell back.
         - `answer`: a candidate or final answer. With reflection there can be several; the last one
-          is the reply's `answer`.
+          is the reply's `answer`, and it comes from the `response` node.
+
+        Every event also has `node`, the graph step that produced it: `context`, `router`, `react`,
+        `plan-execute`, `reflect` or `response`.
       oneOf:
         - $ref: '#/components/schemas/ThoughtEvent'
         - $ref: '#/components/schemas/ActionEvent'
@@ -420,6 +646,8 @@ components:
         - $ref: '#/components/schemas/PlanEvent'
         - $ref: '#/components/schemas/CritiqueEvent'
         - $ref: '#/components/schemas/AnswerEvent'
+        - $ref: '#/components/schemas/RouteEvent'
+        - $ref: '#/components/schemas/FallbackEvent'
       discriminator:
         propertyName: type
         mapping:
@@ -429,6 +657,17 @@ components:
           plan: '#/components/schemas/PlanEvent'
           critique: '#/components/schemas/CritiqueEvent'
           answer: '#/components/schemas/AnswerEvent'
+          route: '#/components/schemas/RouteEvent'
+          fallback: '#/components/schemas/FallbackEvent'
+
+    FallbackEvent:
+      type: object
+      required: [type, from, to, error]
+      properties:
+        type: { type: string, const: fallback }
+        from: { type: string, minLength: 1, description: "The primary model name." }
+        to: { type: string, minLength: 1, description: "The fallback model name." }
+        error: { type: string, minLength: 1, description: "Class name of the primary model's error, never provider text." }
 
     ThoughtEvent:
       type: object
@@ -488,6 +727,19 @@ components:
             feedback (this can call write tools a second time).
         content: { type: string, description: "The critic's explanation. Empty when approved." }
 
+    RouteEvent:
+      type: object
+      required: [node, type, route, source, reason]
+      properties:
+        node: { type: string, const: router }
+        type: { type: string, const: route }
+        route: { type: string, enum: [react, plan-execute, reflect], description: "The strategy that ran." }
+        source:
+          type: string
+          enum: [router, override, fallback]
+          description: "Who decided: the router, the caller (`strategy` or `reflect: true`), or the fallback to `react` after a router failure."
+        reason: { type: string, description: "The router's reason, `Requested by the caller` for an override, or `Router failed: ...` for a fallback." }
+
     AnswerEvent:
       type: object
       required: [type, content]
@@ -497,13 +749,21 @@ components:
 
     Metrics:
       type: object
-      required: [llmCalls, latencyMs, historyMessages]
+      required: [llmCalls, latencyMs, historyMessages, recalledMemories, promptTokens, modelUsed, contextBreakdown]
       description: Cost of the run.
       properties:
+        modelUsed:
+          type: [string, 'null']
+          minLength: 1
+          description: |
+            The model of the last call that got an answer: the primary, or the fallback when that
+            call fell back. `null` when no call got an answer.
         llmCalls:
           type: integer
           minimum: 0
-          description: Number of model calls, including the critic's.
+          description: |
+            Number of requests sent to a model, including the critic's, each retry, and the
+            fallback attempt.
         latencyMs:
           type: integer
           minimum: 0
@@ -514,6 +774,101 @@ components:
           description: |
             How many earlier messages of the conversation the agent was given (at most 12). It is 0
             for a new conversation.
+        recalledMemories:
+          type: integer
+          minimum: 0
+          maximum: 3
+          description: How many remembered facts the agent was given (0 to 3).
+        promptTokens:
+          type: [integer, 'null']
+          minimum: 0
+          description: Real input tokens the provider reported over every model call of the run. `null` when none did.
+        contextBreakdown:
+          $ref: '#/components/schemas/ContextBreakdown'
+
+    ContextBreakdown:
+      type: object
+      required: [system, tools, history, memories, message, total]
+      description: |
+        Estimated tokens (characters / 4) of the starting context, by source. `total` is the sum of
+        the other five.
+      properties:
+        system: { type: integer, minimum: 0 }
+        tools: { type: integer, minimum: 0 }
+        history: { type: integer, minimum: 0 }
+        memories: { type: integer, minimum: 0 }
+        message: { type: integer, minimum: 0 }
+        total: { type: integer, minimum: 0 }
+
+    RequestReply:
+      type: object
+      description: |
+        The record of one chat request, plus its trace. The record is the same for every status of
+        the request, including the 4xx and 5xx ones.
+      required: [requestId, conversationId, route, routeSource, outcome, httpStatus, startedAt, durationMs, error, metrics, trace]
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        conversationId:
+          type: [string, 'null']
+          description: The conversation the request ran in. `null` when it never reached one.
+        route:
+          type: [string, 'null']
+          enum: [react, plan-execute, reflect, null]
+          description: The strategy that ran. `null` when no route was chosen.
+        routeSource:
+          type: [string, 'null']
+          enum: [router, override, fallback, null]
+          description: Who chose `route`. `null` exactly when `route` is `null`.
+        outcome:
+          type: string
+          enum: [completed, iteration_limit, invalid_body, unknown_strategy, conversation_not_found, run_failed, model_unavailable, timeout, internal]
+          description: "How the request ended. Mirrors the HTTP status: `completed` and `iteration_limit` for 200, the error name otherwise."
+        httpStatus:
+          type: integer
+          minimum: 100
+          maximum: 599
+          description: The HTTP status the request was answered with.
+        startedAt:
+          type: string
+          format: date-time
+          description: When the request started, as an ISO 8601 UTC timestamp.
+        durationMs:
+          type: integer
+          minimum: 0
+          description: How long the request took, in milliseconds.
+        error:
+          type: [object, 'null']
+          required: [name]
+          additionalProperties: false
+          description: The class name of the error that ended the request, or `null`. The error message is stored server-side only and never returned, like the chat reply.
+          properties:
+            name: { type: string, description: "Class name of the error." }
+        metrics:
+          oneOf:
+            - $ref: '#/components/schemas/Metrics'
+            - type: 'null'
+          description: The run's metrics, or `null` when the run never produced them.
+        trace:
+          type: array
+          description: |
+            The steps of the request, ordered by `position` ascending. Empty when there are none. Each
+            item is a trace event with its `position`; without the positions the list equals the
+            `trace` of the chat reply.
+          items:
+            allOf:
+              - $ref: '#/components/schemas/TracePosition'
+              - $ref: '#/components/schemas/TraceEvent'
+
+    TracePosition:
+      type: object
+      required: [position]
+      properties:
+        position:
+          type: integer
+          minimum: 0
+          description: The index of the event in the trace, counted from 0.
 
     ValidationIssue:
       type: object
@@ -570,6 +925,27 @@ components:
         metrics:
           $ref: '#/components/schemas/Metrics'
 
+    ModelUnavailableError:
+      type: object
+      required: [error, message, runError, conversationId]
+      properties:
+        error: { type: string, const: model_unavailable }
+        message: { type: string }
+        conversationId: { type: string, description: "The conversation the request ran in. Nothing was saved to it." }
+        runError:
+          type: object
+          required: [name, message]
+          properties:
+            name: { type: string, description: "Class name of the primary model's final error, such as `RateLimitError`." }
+            message: { type: string, description: "Fixed text; the real message is in the server log." }
+        trace:
+          type: array
+          description: Steps taken before the failure. Absent when the run threw.
+          items:
+            $ref: '#/components/schemas/TraceEvent'
+        metrics:
+          $ref: '#/components/schemas/Metrics'
+
     TimeoutError:
       type: object
       required: [error, message, timeoutMs, conversationId]
@@ -593,3 +969,37 @@ components:
       properties:
         error: { type: string, const: internal }
         message: { type: string }
+
+    InvalidParamsError:
+      type: object
+      required: [error, message, issues]
+      description: The id of `GET /requests/{id}` is not a UUID.
+      properties:
+        error: { type: string, const: invalid_params }
+        message: { type: string }
+        issues:
+          type: array
+          items:
+            $ref: '#/components/schemas/ValidationIssue'
+
+    RequestNotFoundError:
+      type: object
+      required: [error, message, requestId]
+      description: No recorded request has this id.
+      properties:
+        error: { type: string, const: request_not_found }
+        message: { type: string }
+        requestId: { type: string, description: "The id that was looked up." }
+
+    LookupErrorReply:
+      description: The error bodies of `GET /requests/{id}`. None carries a `requestId`.
+      oneOf:
+        - $ref: '#/components/schemas/InvalidParamsError'
+        - $ref: '#/components/schemas/RequestNotFoundError'
+        - $ref: '#/components/schemas/InternalError'
+      discriminator:
+        propertyName: error
+        mapping:
+          invalid_params: '#/components/schemas/InvalidParamsError'
+          request_not_found: '#/components/schemas/RequestNotFoundError'
+          internal: '#/components/schemas/InternalError'

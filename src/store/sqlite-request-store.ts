@@ -1,0 +1,191 @@
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { StoreOpenError } from "../domain/errors.ts";
+import { RequestRecord } from "../domain/schemas.ts";
+import {
+  NODE_NAMES,
+  TRACE_EVENT_TYPES,
+  type NodeName,
+  type NodeTraceEvent,
+  type StoredTraceEvent,
+} from "../domain/types.ts";
+import type { RequestStore } from "./request-store.ts";
+import { resolveDbPath } from "./sqlite-ops-store.ts";
+
+/**
+ * The CHECK lists are literal text on purpose: they are the second line of defence, so they must
+ * not move with the zod enums. A parity test keeps them in step.
+ */
+export const REQUEST_SCHEMA = `
+CREATE TABLE IF NOT EXISTS requests (
+  id TEXT PRIMARY KEY CHECK (length(id) > 0),
+  conversation_id TEXT,
+  route TEXT CHECK (route IN ('react', 'plan-execute', 'reflect')),
+  route_source TEXT CHECK (route_source IN ('router', 'override', 'fallback')),
+  outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'iteration_limit', 'invalid_body',
+    'unknown_strategy', 'conversation_not_found', 'run_failed', 'model_unavailable', 'timeout',
+    'internal')),
+  http_status INTEGER NOT NULL CHECK (http_status BETWEEN 100 AND 599),
+  started_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+  error_name TEXT,
+  error_message TEXT,
+  llm_calls INTEGER,
+  latency_ms INTEGER,
+  history_messages INTEGER,
+  recalled_memories INTEGER,
+  prompt_tokens INTEGER,
+  model_used TEXT,
+  context_breakdown TEXT CHECK (context_breakdown IS NULL OR json_valid(context_breakdown)),
+  CHECK ((route IS NULL) = (route_source IS NULL)),
+  CHECK ((error_name IS NULL) = (error_message IS NULL)),
+  CHECK ((llm_calls IS NULL) = (context_breakdown IS NULL))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS trace_events (
+  request_id TEXT NOT NULL REFERENCES requests(id),
+  position INTEGER NOT NULL CHECK (position >= 0),
+  node TEXT NOT NULL CHECK (node IN ('context', 'router', 'react', 'plan-execute', 'reflect', 'response')),
+  type TEXT NOT NULL CHECK (type IN ('thought', 'action', 'observation', 'plan', 'critique',
+    'answer', 'summarize', 'route', 'fallback')),
+  payload TEXT NOT NULL CHECK (json_valid(payload)),
+  PRIMARY KEY (request_id, position)
+) STRICT;
+`;
+
+type Row = Record<string, unknown>;
+
+/** Pure: a `requests` row as the domain record, parsed so a row edited by hand fails loudly. */
+export const recordFromRow = (row: Row): RequestRecord =>
+  RequestRecord.parse({
+    requestId: row.id,
+    conversationId: row.conversation_id,
+    route: row.route,
+    routeSource: row.route_source,
+    outcome: row.outcome,
+    httpStatus: row.http_status,
+    startedAt: row.started_at,
+    durationMs: row.duration_ms,
+    error: row.error_name === null ? null : { name: row.error_name, message: row.error_message },
+    metrics:
+      row.llm_calls === null
+        ? null
+        : {
+            llmCalls: row.llm_calls,
+            latencyMs: row.latency_ms,
+            historyMessages: row.history_messages,
+            recalledMemories: row.recalled_memories,
+            promptTokens: row.prompt_tokens,
+            modelUsed: row.model_used,
+            contextBreakdown: JSON.parse(String(row.context_breakdown)),
+          },
+  });
+
+/** Pure: a `trace_events` row as a stored event. `node` and `type` are checked against the domain lists. */
+export const traceEventFromRow = (row: Row): StoredTraceEvent => {
+  const node = String(row.node);
+  const type = String(row.type);
+  if (!(NODE_NAMES as readonly string[]).includes(node)) throw new TypeError(`Unknown trace node "${node}"`);
+  if (!(TRACE_EVENT_TYPES as readonly string[]).includes(type)) throw new TypeError(`Unknown trace type "${type}"`);
+  const payload: unknown = JSON.parse(String(row.payload));
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    throw new TypeError("A trace payload must be a JSON object");
+  }
+  return { position: Number(row.position), node: node as NodeName, type, ...payload } as StoredTraceEvent;
+};
+
+/** SQLite behind `RequestStore`. Every value goes through a prepared statement; `exec` only sees constant text. */
+export class SqliteRequestStore implements RequestStore {
+  private readonly db: DatabaseSync;
+
+  private readonly insertRequest: StatementSync;
+  private readonly insertEvent: StatementSync;
+  private readonly selectRequest: StatementSync;
+  private readonly selectEvents: StatementSync;
+
+  constructor(pathOrDb: string | DatabaseSync) {
+    this.db = typeof pathOrDb === "string" ? new DatabaseSync(pathOrDb) : pathOrDb;
+    try {
+      this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
+      this.db.exec(REQUEST_SCHEMA);
+
+      this.insertRequest = this.db.prepare(
+        "INSERT INTO requests (id, conversation_id, route, route_source, outcome, http_status, started_at, " +
+          "duration_ms, error_name, error_message, llm_calls, latency_ms, history_messages, recalled_memories, " +
+          "prompt_tokens, model_used, context_breakdown) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      this.insertEvent = this.db.prepare(
+        "INSERT INTO trace_events (request_id, position, node, type, payload) VALUES (?, ?, ?, ?, ?)",
+      );
+      this.selectRequest = this.db.prepare(
+        "SELECT id, conversation_id, route, route_source, outcome, http_status, started_at, duration_ms, " +
+          "error_name, error_message, llm_calls, latency_ms, history_messages, recalled_memories, " +
+          "prompt_tokens, model_used, context_breakdown FROM requests WHERE id = ?",
+      );
+      this.selectEvents = this.db.prepare(
+        "SELECT position, node, type, payload FROM trace_events WHERE request_id = ? ORDER BY position",
+      );
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  save(record: RequestRecord, trace: readonly NodeTraceEvent[]): void {
+    const m = record.metrics;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.insertRequest.run(
+        record.requestId,
+        record.conversationId,
+        record.route,
+        record.routeSource,
+        record.outcome,
+        record.httpStatus,
+        record.startedAt,
+        record.durationMs,
+        record.error?.name ?? null,
+        record.error?.message ?? null,
+        m?.llmCalls ?? null,
+        m?.latencyMs ?? null,
+        m?.historyMessages ?? null,
+        m?.recalledMemories ?? null,
+        m?.promptTokens ?? null,
+        m?.modelUsed ?? null,
+        m === null ? null : JSON.stringify(m.contextBreakdown),
+      );
+      trace.forEach((event, position) => {
+        const { node, type, ...payload } = event;
+        this.insertEvent.run(record.requestId, position, node, type, JSON.stringify(payload));
+      });
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  find(requestId: string): (RequestRecord & { trace: StoredTraceEvent[] }) | undefined {
+    const row = this.selectRequest.get(requestId);
+    if (row === undefined) return undefined;
+    const trace = this.selectEvents.all(requestId).map(traceEventFromRow);
+    return { ...recordFromRow(row), trace };
+  }
+}
+
+/** Opens the request store on the same file as the other stores, creating the directory if needed. */
+export function openRequestStore(env: NodeJS.ProcessEnv = process.env): SqliteRequestStore {
+  const path = resolveDbPath(env);
+  try {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    return new SqliteRequestStore(path);
+  } catch (error) {
+    throw new StoreOpenError(path, error instanceof Error ? error.message : String(error));
+  }
+}

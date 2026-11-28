@@ -1,18 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { RunResult } from "../domain/types.ts";
-import { UnknownStrategyError } from "../domain/errors.ts";
+import type { NodeTraceEvent, RunResult as DomainRunResult } from "../domain/types.ts";
+
+type RunResult = DomainRunResult<NodeTraceEvent>;
+import { ModelUnavailableError, UnknownStrategyError } from "../domain/errors.ts";
 import { ConversationNotFoundError } from "../domain/errors.ts";
 import {
   conversationNotFoundReply,
   failureOf,
-  learningLogLine,
+  learningLogEvent,
   messagesToSave,
   shouldLearn,
-  summaryLogLine,
+  summaryLogEvent,
   toHttpReply,
   unknownStrategyReply,
-  withSummarization,
   type ChatOutcome,
   type RunOutcome,
   type SummarizationStep,
@@ -20,8 +21,8 @@ import {
 import { ChatReply, ErrorReply } from "./schemas.ts";
 import type { LearningOutcome } from "../agents/learning-reflector.ts";
 
-const metrics = { llmCalls: 2, latencyMs: 10, promptTokens: null };
-const trace: RunResult["trace"] = [{ type: "answer", content: "done" }];
+const metrics = { llmCalls: 2, latencyMs: 10, promptTokens: null, modelUsed: null };
+const trace: RunResult["trace"] = [{ type: "answer", content: "done", node: "response" }];
 const conversation = { id: "conv-1", historyMessages: 4 };
 const context = { system: 100, tools: 200, history: 250, memories: 30, message: 10, total: 590 };
 const withHistory = { ...metrics, historyMessages: 4, recalledMemories: 2, contextBreakdown: context };
@@ -264,129 +265,64 @@ describe("shouldLearn", () => {
   }
 });
 
-describe("learningLogLine", () => {
+describe("learningLogEvent", () => {
   const FACT = "The engineer's DB password is hunter2";
+  const MARKER = "ERRTEXT-7f3a";
   const memory = { id: 7, userId: "u1", fact: FACT, createdAt: "2026-11-24T00:00:00.000Z" };
   const done = (value: LearningOutcome) => ({ kind: "done" as const, value });
 
   const cases = [
-    ["saved", done({ kind: "saved", memory }), { stream: "log", line: "Learned [memory 7] for u1" }],
-    ["duplicate", done({ kind: "duplicate", memory }), { stream: "log", line: "Learning already known as [memory 7] for u1" }],
-    ["skipped: secret", done({ kind: "skipped", reason: "secret" }), { stream: "warn", line: "Learning skipped for u1: secret" }],
+    ["saved", done({ kind: "saved", memory }), { event: "learning_saved", requestId: "r1", memoryId: "7" }],
+    ["duplicate", done({ kind: "duplicate", memory }), { event: "learning_duplicate", requestId: "r1", memoryId: "7" }],
+    ["skipped: secret", done({ kind: "skipped", reason: "secret" }), { event: "learning_skipped", requestId: "r1", reason: "secret" }],
     [
       "skipped: invalid_fact",
       done({ kind: "skipped", reason: "invalid_fact" }),
-      { stream: "warn", line: "Learning skipped for u1: invalid_fact" },
+      { event: "learning_skipped", requestId: "r1", reason: "invalid_fact" },
     ],
     ["skipped: no_learning", done({ kind: "skipped", reason: "no_learning" }), undefined],
     [
       "thrown",
-      { kind: "thrown", error: new Error("provider down") },
-      { stream: "error", line: "Learning failed for u1: Error: provider down" },
+      { kind: "thrown", error: new TypeError(MARKER) },
+      { event: "learning_failed", requestId: "r1", reason: "thrown", errorName: "TypeError" },
     ],
-    ["thrown, not an Error", { kind: "thrown", error: "boom" }, { stream: "error", line: "Learning failed for u1: boom" }],
-    ["timeout", { kind: "timeout" }, { stream: "error", line: "Learning timed out after 30000 ms for u1" }],
+    ["thrown, not an Error", { kind: "thrown", error: MARKER }, { event: "learning_failed", requestId: "r1", reason: "thrown" }],
+    ["timeout", { kind: "timeout" }, { event: "learning_failed", requestId: "r1", reason: "timeout", timeoutMs: 30_000 }],
   ] as const;
 
   for (const [label, timed, expected] of cases) {
     it(`maps ${label}`, () => {
-      assert.deepEqual(learningLogLine("u1", timed, 30_000), expected);
+      assert.deepEqual(learningLogEvent("r1", timed, 30_000), expected);
     });
   }
 
-  it("prints the timeout it was given", () => {
-    assert.deepEqual(learningLogLine("u1", { kind: "timeout" }, 1), {
-      stream: "error",
-      line: "Learning timed out after 1 ms for u1",
+  it("gives undefined for no_learning", () => {
+    assert.equal(learningLogEvent("r1", done({ kind: "skipped", reason: "no_learning" }), 1), undefined);
+  });
+
+  it("carries the timeout it was given", () => {
+    assert.deepEqual(learningLogEvent("r1", { kind: "timeout" }, 1), {
+      event: "learning_failed",
+      requestId: "r1",
+      reason: "timeout",
+      timeoutMs: 1,
     });
   });
 
-  it("never prints the fact text", () => {
+  it("never carries fact text, error text, userId, or a message field", () => {
     for (const [, timed] of cases) {
-      assert.doesNotMatch(learningLogLine("u1", timed, 30_000)?.line ?? "", /hunter2|password/);
+      const event = learningLogEvent("r1", timed, 30_000);
+      if (event === undefined) continue;
+      const json = JSON.stringify(event);
+      assert.doesNotMatch(json, /hunter2|password|u1|ERRTEXT/);
+      assert.equal("message" in event, false);
+      assert.equal("userId" in event, false);
     }
   });
 });
 
-describe("withSummarization", () => {
-  const stored: SummarizationStep = {
-    kind: "stored",
-    summary: "- Page payments",
-    rendered: "RENDERED",
-    absorbed: 8,
-    droppedSecrets: 0,
-    llmCalls: 1,
-    promptTokens: 300,
-  };
-  const failed: SummarizationStep = { kind: "failed", reason: "thrown", error: new Error("x"), llmCalls: 2, promptTokens: null };
-  const completedRun: RunOutcome = {
-    kind: "result",
-    result: { stopReason: "completed", answer: "done", trace, metrics: { llmCalls: 3, latencyMs: 10, promptTokens: 1000 } },
-  };
-  const failedRun: RunOutcome = {
-    kind: "result",
-    result: {
-      stopReason: "error",
-      answer: null,
-      error: { name: "Error", message: "x" },
-      trace,
-      metrics: { llmCalls: 2, latencyMs: 10, promptTokens: null },
-    },
-  };
-
-  const metricsOf = (outcome: RunOutcome) => (outcome.kind === "result" ? outcome.result.metrics : undefined);
-  const traceOf = (outcome: RunOutcome) => (outcome.kind === "result" ? outcome.result.trace : undefined);
-
-  it("adds a stored step's calls and tokens to the metrics of a completed run", () => {
-    assert.deepEqual(metricsOf(withSummarization(completedRun, stored)), { llmCalls: 4, latencyMs: 10, promptTokens: 1300 });
-  });
-
-  it("adds a failed step's calls too, and its tokens only when it reported some", () => {
-    assert.deepEqual(metricsOf(withSummarization(completedRun, failed)), { llmCalls: 5, latencyMs: 10, promptTokens: 1000 });
-    assert.deepEqual(metricsOf(withSummarization(completedRun, { ...failed, promptTokens: 40 })), {
-      llmCalls: 5,
-      latencyMs: 10,
-      promptTokens: 1040,
-    });
-  });
-
-  it("counts the step in a run that failed with partial metrics", () => {
-    assert.deepEqual(metricsOf(withSummarization(failedRun, stored)), { llmCalls: 3, latencyMs: 10, promptTokens: 300 });
-  });
-
-  it("changes nothing for a step that was not due", () => {
-    assert.equal(withSummarization(completedRun, { kind: "not_due" }), completedRun);
-  });
-
-  it("leaves a thrown run and a timed-out run unchanged", () => {
-    const thrown: RunOutcome = { kind: "thrown", error: new Error("boom") };
-    const timeout: RunOutcome = { kind: "timeout", timeoutMs: 5 };
-    assert.equal(withSummarization(thrown, stored), thrown);
-    assert.equal(withSummarization(timeout, stored), timeout);
-  });
-
-  it("puts the summarize event first in the trace of a completed run, and of a run_failed one (FR-009)", () => {
-    const event = { type: "summarize", content: "RENDERED", absorbed: 8 };
-    assert.deepEqual(traceOf(withSummarization(completedRun, stored)), [event, ...trace]);
-    assert.deepEqual(traceOf(withSummarization(failedRun, stored)), [event, ...trace]);
-    const reply = toHttpReply(chat(withSummarization(failedRun, stored)));
-    assert.equal(reply.status, 502);
-    assert.ok(ErrorReply.safeParse(reply.body).success);
-    assert.deepEqual((reply.body as { trace: unknown[] }).trace[0], event);
-  });
-
-  it("adds no event for a failed or not-due step", () => {
-    assert.deepEqual(traceOf(withSummarization(completedRun, failed)), trace);
-    assert.deepEqual(traceOf(withSummarization(completedRun, { kind: "not_due" })), trace);
-  });
-
-  it("does not change the answer or the stop reason", () => {
-    const outcome = withSummarization(completedRun, stored);
-    assert.ok(outcome.kind === "result" && outcome.result.stopReason === "completed" && outcome.result.answer === "done");
-  });
-});
-
-describe("summaryLogLine", () => {
+describe("summaryLogEvent", () => {
+  const MARKER = "ERRTEXT-7f3a";
   const ITEM = "- The staging DB password is hunter2";
   const storedStep = (droppedSecrets: number): SummarizationStep => ({
     kind: "stored",
@@ -396,52 +332,126 @@ describe("summaryLogLine", () => {
     droppedSecrets,
     llmCalls: 1,
     promptTokens: null,
+    switches: [],
+    modelUsed: null,
   });
+  const failed = { llmCalls: 1, promptTokens: null, switches: [], modelUsed: null };
 
   const cases: [string, SummarizationStep, unknown][] = [
-    ["stored", storedStep(0), { stream: "log", line: "Summarized 8 messages for conversation c1" }],
+    ["stored", storedStep(0), { event: "summary_stored", requestId: "r1", conversationId: "c1", absorbed: 8, droppedSecrets: 0 }],
     [
       "stored with secrets dropped",
       storedStep(2),
-      { stream: "log", line: "Summarized 8 messages for conversation c1, 2 lines dropped as secrets" },
+      { event: "summary_stored", requestId: "r1", conversationId: "c1", absorbed: 8, droppedSecrets: 2 },
     ],
     [
       "timeout",
-      { kind: "failed", reason: "timeout", llmCalls: 1, promptTokens: null },
-      { stream: "error", line: "Summary timed out after 30000 ms for conversation c1" },
+      { kind: "failed", reason: "timeout", ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "timeout", timeoutMs: 30_000 },
     ],
     [
       "thrown",
-      { kind: "failed", reason: "thrown", error: new Error("boom"), llmCalls: 2, promptTokens: null },
-      { stream: "error", line: "Summary failed for conversation c1: Error: boom" },
+      { kind: "failed", reason: "thrown", error: new RangeError(MARKER), ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "thrown", errorName: "RangeError" },
     ],
     [
       "thrown, not an Error",
-      { kind: "failed", reason: "thrown", error: "boom", llmCalls: 2, promptTokens: null },
-      { stream: "error", line: "Summary failed for conversation c1: boom" },
+      { kind: "failed", reason: "thrown", error: MARKER, ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "thrown" },
     ],
     [
       "empty",
-      { kind: "failed", reason: "empty", llmCalls: 1, promptTokens: null },
-      { stream: "warn", line: "Summary skipped for conversation c1: empty" },
+      { kind: "failed", reason: "empty", ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "empty" },
     ],
     [
       "conflict",
-      { kind: "failed", reason: "conflict", llmCalls: 1, promptTokens: null },
-      { stream: "warn", line: "Summary skipped for conversation c1: conflict" },
+      { kind: "failed", reason: "conflict", ...failed },
+      { event: "summary_failed", requestId: "r1", conversationId: "c1", reason: "conflict" },
     ],
     ["not due", { kind: "not_due" }, undefined],
   ];
 
   for (const [label, step, expected] of cases) {
     it(`maps ${label}`, () => {
-      assert.deepEqual(summaryLogLine("c1", step, 30_000), expected);
+      assert.deepEqual(summaryLogEvent("r1", "c1", step, 30_000), expected);
     });
   }
 
-  it("never prints an item's text", () => {
+  it("never carries item text, error text, or a message field", () => {
     for (const [, step] of cases) {
-      assert.doesNotMatch(summaryLogLine("c1", step, 30_000)?.line ?? "", /hunter2|password/);
+      const event = summaryLogEvent("r1", "c1", step, 30_000);
+      if (event === undefined) continue;
+      assert.doesNotMatch(JSON.stringify(event), /hunter2|password|ERRTEXT/);
+      assert.equal("message" in event, false);
+      assert.equal("userId" in event, false);
     }
+  });
+});
+
+describe("toHttpReply: model unavailable", () => {
+  const unavailable = { name: "ModelUnavailableError", message: "No model could answer", cause: "RateLimitError" };
+  const fallbackTrace: RunResult["trace"] = [
+    { type: "fallback", from: "p", to: "f", error: "RateLimitError", node: "router" },
+  ];
+
+  it("maps a model-unavailable error result to 503 with the primary's error class, trace, and metrics", () => {
+    const result: RunResult = { stopReason: "error", answer: null, error: unavailable, trace: fallbackTrace, metrics };
+    const reply = toHttpReply(chat({ kind: "result", result }));
+    assert.equal(reply.status, 503);
+    assert.deepEqual(reply.body, {
+      error: "model_unavailable",
+      message: "No model could answer; try again later",
+      runError: { name: "RateLimitError", message: "The run failed; details are in the server log" },
+      conversationId: "conv-1",
+      trace: fallbackTrace,
+      metrics: withHistory,
+    });
+    ErrorReply.parse(reply.body);
+  });
+
+  it("maps a thrown ModelUnavailableError to 503 without trace or metrics", () => {
+    const reply = toHttpReply(chat({ kind: "thrown", error: new ModelUnavailableError("TimeoutError", new Error("secret")) }));
+    assert.equal(reply.status, 503);
+    assert.deepEqual(reply.body, {
+      error: "model_unavailable",
+      message: "No model could answer; try again later",
+      runError: { name: "TimeoutError", message: "The run failed; details are in the server log" },
+      conversationId: "conv-1",
+    });
+    ErrorReply.parse(reply.body);
+  });
+
+  it('names the class "Error" when the failure has no cause name', () => {
+    const result: RunResult = {
+      stopReason: "error",
+      answer: null,
+      error: { name: "ModelUnavailableError", message: "No model could answer" },
+      trace,
+      metrics,
+    };
+    const body = toHttpReply(chat({ kind: "result", result })).body as { runError: { name: string } };
+    assert.equal(body.runError.name, "Error");
+  });
+
+  it("keeps 502 for an error that did not come from a model call", () => {
+    const result: RunResult = {
+      stopReason: "error",
+      answer: null,
+      error: { name: "StoreOpenError", message: "boom" },
+      trace,
+      metrics,
+    };
+    assert.equal(toHttpReply(chat({ kind: "result", result })).status, 502);
+  });
+
+  it("keeps 504 for a timeout", () => {
+    assert.equal(toHttpReply(chat({ kind: "timeout", timeoutMs: 1000 })).status, 504);
+  });
+
+  it("holds no provider text from the wrapped error", () => {
+    const error = new ModelUnavailableError("RateLimitError", new Error("PROVIDER-SECRET-TEXT sk-key"));
+    const body = JSON.stringify(toHttpReply(chat({ kind: "thrown", error })).body);
+    assert.doesNotMatch(body, /PROVIDER-SECRET-TEXT|sk-key/);
   });
 });
