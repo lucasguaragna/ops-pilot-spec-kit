@@ -223,6 +223,8 @@ export const RecordMetrics = z.object({
   historyMessages: RecordCount,
   recalledMemories: RecordCount,
   promptTokens: RecordCount.nullable(),
+  /** Output tokens the provider reported over every finished call; null when none did, and for records stored before this field existed. */
+  completionTokens: RecordCount.nullable(),
   modelUsed: z.string().min(1).nullable(),
   contextBreakdown: z
     .object({
@@ -268,3 +270,55 @@ export const routeSourceMatchesRouteIssue = {
 
 export const RequestRecord = RequestRecordObject.refine(routeSourceMatchesRoute, routeSourceMatchesRouteIssue);
 export type RequestRecord = z.infer<typeof RequestRecord>;
+
+/** The period a stats report covers. `from` is inclusive. */
+export const StatsWindow = z.object({
+  since: z.string().min(1),
+  from: z.iso.datetime(),
+  to: z.iso.datetime(),
+});
+export type StatsWindow = z.infer<typeof StatsWindow>;
+
+/** The numbers of one set of requests. The plain object, so a group can `.extend` it. */
+export const UsageObject = z.object({
+  requests: RecordCount,
+  errors: RecordCount,
+  promptTokens: RecordCount,
+  completionTokens: RecordCount,
+  totalTokens: RecordCount,
+  /** USD, an estimate from the price table. `:free` models add 0. */
+  costUsd: z.number().nonnegative().finite(),
+  /** Requests that used tokens on a paid model with no known price; they add nothing to `costUsd`. */
+  unpricedRequests: RecordCount,
+  /** Nearest-rank percentiles of request duration; null when there are no requests. */
+  p50Ms: RecordCount.nullable(),
+  p95Ms: RecordCount.nullable(),
+});
+
+export const usageRules = (u: z.infer<typeof UsageObject>): boolean =>
+  u.totalTokens === u.promptTokens + u.completionTokens &&
+  u.errors <= u.requests &&
+  u.unpricedRequests <= u.requests &&
+  (u.requests === 0) === (u.p50Ms === null) &&
+  (u.requests === 0) === (u.p95Ms === null);
+const usageRulesIssue = { message: "usage numbers disagree with each other" };
+
+export const Usage = UsageObject.refine(usageRules, usageRulesIssue);
+export type Usage = z.infer<typeof Usage>;
+
+/** Where a request has no route or no model, it is grouped under this key. */
+export const UNKNOWN_GROUP = "unknown";
+
+export const RouteUsage = UsageObject.extend({ route: z.enum([...ROUTES, UNKNOWN_GROUP]) }).refine(usageRules, usageRulesIssue);
+export type RouteUsage = z.infer<typeof RouteUsage>;
+
+export const ModelUsage = UsageObject.extend({ model: z.string().min(1) }).refine(usageRules, usageRulesIssue);
+export type ModelUsage = z.infer<typeof ModelUsage>;
+
+export const StatsReport = z.object({
+  window: StatsWindow,
+  overall: Usage,
+  byRoute: z.array(RouteUsage),
+  byModel: z.array(ModelUsage),
+});
+export type StatsReport = z.infer<typeof StatsReport>;

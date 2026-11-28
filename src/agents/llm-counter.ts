@@ -1,6 +1,6 @@
 import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
 import type { LLMResult } from "@langchain/core/outputs";
-import { addPromptTokens, promptTokensOf } from "../context/tokens.ts";
+import { addCompletionTokens, addPromptTokens, completionTokensOf, promptTokensOf } from "../context/tokens.ts";
 import type { TraceEvent } from "../domain/types.ts";
 
 /** One model call that went from the primary model to the fallback. */
@@ -25,6 +25,8 @@ export class LlmCallCounter extends BaseCallbackHandler {
   count = 0;
   /** Null until some finished call reports usage, so "not reported" differs from 0. */
   promptTokens: number | null = null;
+  /** Output tokens, summed the same way; null until some finished call reports them. */
+  completionTokens: number | null = null;
   /** One per model call that went to the fallback, in order. */
   switches: Switch[] = [];
   /** The model of the last finished call that the resilient model marked; null when none was. */
@@ -77,6 +79,7 @@ export class LlmCallCounter extends BaseCallbackHandler {
   /** A call that fails or is aborted never reaches here, so it adds nothing. */
   override handleLLMEnd(output: LLMResult, runId: string): void {
     this.promptTokens = addPromptTokens(this.promptTokens, promptTokensOf(output));
+    this.completionTokens = addCompletionTokens(this.completionTokens, completionTokensOf(output));
     this.modelUsed = this.modelOfRun.get(runId) ?? this.modelUsed;
   }
 

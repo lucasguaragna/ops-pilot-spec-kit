@@ -259,6 +259,7 @@ export function createPlanExecuteStrategy(
         llmCalls: counter.count,
         latencyMs: Date.now() - started,
         promptTokens: counter.promptTokens,
+        completionTokens: counter.completionTokens,
         modelUsed: counter.modelUsed,
       };
       if (outcome.stopReason === "completed") {

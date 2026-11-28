@@ -19,6 +19,13 @@ export class FakeRequestStore implements RequestStore {
     this.rows.set(record.requestId, stored);
   }
 
+  listSince(startIso: string): RequestRecord[] {
+    return [...this.rows.values()]
+      .filter((row) => row.startedAt >= startIso)
+      .sort((a, b) => (a.startedAt < b.startedAt ? -1 : a.startedAt > b.startedAt ? 1 : a.requestId < b.requestId ? -1 : 1))
+      .map(({ trace: _trace, ...record }) => structuredClone(record));
+  }
+
   find(requestId: string): Stored | undefined {
     const row = this.rows.get(requestId);
     return row === undefined ? undefined : structuredClone(row);
@@ -37,6 +44,10 @@ export class RequestStoreTestError extends Error {
 export class FailingRequestStore implements RequestStore {
   save(_record: RequestRecord, _trace: readonly NodeTraceEvent[]): void {
     throw new RequestStoreTestError();
+  }
+
+  listSince(_startIso: string): RequestRecord[] {
+    return [];
   }
 
   find(_requestId: string): undefined {

@@ -75,6 +75,8 @@ export interface Metrics {
    * reported usage. Null when none did.
    */
   promptTokens: number | null;
+  /** Sum of `usage_metadata.output_tokens` over the same calls. Null when none reported. */
+  completionTokens: number | null;
   /** The model that answered the last finished call; null when no call did. */
   modelUsed: string | null;
 }

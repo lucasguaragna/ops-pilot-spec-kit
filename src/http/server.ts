@@ -10,7 +10,9 @@ import type { Logger } from "../obs/logger.ts";
 import { randomUUID } from "node:crypto";
 import { BackgroundTasks } from "./background-tasks.ts";
 import { postChat } from "./chat-controller.ts";
+import { MODEL_PRICES, type Prices } from "../stats/prices.ts";
 import { getRequest } from "./request-controller.ts";
+import { getStats } from "./stats-controller.ts";
 import { requestContext, requestContextOf } from "./request-context.ts";
 import { recordRequest } from "./request-service.ts";
 import { ChatErrorReply } from "./schemas.ts";
@@ -48,6 +50,8 @@ export interface AppSettings {
   learningTimeoutMs?: number;
   /** How long one history summarization may run. A test seam; production uses the default. */
   summaryTimeoutMs?: number;
+  /** Price per model for the cost in GET /stats. A test seam; production uses `MODEL_PRICES`. */
+  prices?: Prices;
 }
 
 /** The settings with every default filled in. */
@@ -63,6 +67,7 @@ export function resolveSettings(settings: AppSettings): ResolvedSettings {
     background: new BackgroundTasks(),
     learningTimeoutMs: LEARNING_TIMEOUT_MS,
     summaryTimeoutMs: SUMMARY_TIMEOUT_MS,
+    prices: MODEL_PRICES,
     ...settings,
   };
 }
@@ -108,6 +113,7 @@ export function createApp(settings: AppSettings): express.Express {
   app.use(express.json());
   app.post("/chat", postChat(resolved));
   app.get("/requests/:id", getRequest(resolved));
+  app.get("/stats", getStats(resolved));
   app.use(internalError(resolved));
   return app;
 }

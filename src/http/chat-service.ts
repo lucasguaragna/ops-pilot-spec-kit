@@ -99,6 +99,7 @@ async function summarize(
   const spent = {
     llmCalls: counter.count,
     promptTokens: counter.promptTokens,
+    completionTokens: counter.completionTokens,
     switches: counter.switches,
     modelUsed: counter.modelUsed,
   };

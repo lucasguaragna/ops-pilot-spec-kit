@@ -9,6 +9,12 @@ export interface RequestStore {
    */
   save(record: RequestRecord, trace: readonly NodeTraceEvent[]): void;
 
+  /**
+   * The records whose `startedAt` is at or after `startIso`, oldest first, without traces. The
+   * start is an ISO UTC instant as `toISOString` writes it, so text order is time order.
+   */
+  listSince(startIso: string): RequestRecord[];
+
   /** The record and its trace ordered by position, or undefined for an unknown id. */
   find(requestId: string): (RequestRecord & { trace: StoredTraceEvent[] }) | undefined;
 }

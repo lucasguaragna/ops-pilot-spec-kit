@@ -83,6 +83,15 @@ describe("react strategy: prompt tokens", () => {
     assert.equal(result.metrics.promptTokens, 450);
   });
 
+  it("sums the output tokens the provider reported, and is null when none did", async () => {
+    const model = new ScriptedChatModel([withUsage(withToolTurn(), 100, 20), withUsage(textTurn("Done."), 200, 30)]);
+    const result = await strategyWith(model).run("What is firing?", { maxIterations: 5 });
+    assert.equal(result.metrics.completionTokens, 50);
+
+    const silent = await strategyWith(new ScriptedChatModel([withToolTurn(), textTurn("Done.")])).run("What is firing?", { maxIterations: 5 });
+    assert.equal(silent.metrics.completionTokens, null);
+  });
+
   it("does not change the answer, trace, stop reason, or call count", async () => {
     const turns = () => [withToolTurn(), textTurn("Three alerts are firing.")];
     const plain = await strategyWith(new ScriptedChatModel(turns())).run("What is firing?", { maxIterations: 5 });

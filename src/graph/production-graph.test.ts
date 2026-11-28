@@ -6,7 +6,7 @@ import type { ReasoningStrategy, Route, RouteDecision, RunResult, TraceEvent } f
 import { runProductionGraph, type ProductionGraphInput } from "./production-graph.ts";
 import type { Router } from "./router.ts";
 
-const metrics = (llmCalls: number, promptTokens: number | null = null) => ({ llmCalls, latencyMs: 1, promptTokens, modelUsed: null });
+const metrics = (llmCalls: number, promptTokens: number | null = null) => ({ llmCalls, latencyMs: 1, promptTokens, completionTokens: promptTokens === null ? null : 7, modelUsed: null });
 const done = (trace: TraceEvent[], llmCalls = 2, promptTokens: number | null = null): RunResult => ({
   stopReason: "completed",
   answer: "final",
@@ -38,7 +38,7 @@ function harness(decision: RouteDecision = { route: "react", reason: "quick", so
     const router: Router = {
       route: async (input) => {
         h.routerCalls.push(input);
-        return { decision: config.decision ?? decision, llmCalls: 1, promptTokens: 10, switches: [], modelUsed: null };
+        return { decision: config.decision ?? decision, llmCalls: 1, promptTokens: 10, completionTokens: 2, switches: [], modelUsed: null };
       },
     };
     const input: ProductionGraphInput = {
@@ -109,7 +109,7 @@ describe("runProductionGraph: one run per route", () => {
 describe("runProductionGraph: nodes on the trace", () => {
   it("tags every event, in graph order, with the final answer on response", async () => {
     const h = harness({ route: "plan-execute", reason: "r", source: "router" });
-    const { result } = await h.run({}, { step: { kind: "stored", summary: "s", rendered: "Summary: s\n\n", absorbed: 8, droppedSecrets: 0, llmCalls: 1, promptTokens: 5, switches: [], modelUsed: null } });
+    const { result } = await h.run({}, { step: { kind: "stored", summary: "s", rendered: "Summary: s\n\n", absorbed: 8, droppedSecrets: 0, llmCalls: 1, promptTokens: 5, completionTokens: null, switches: [], modelUsed: null } });
     assert.deepEqual(nodes(result.trace), ["context", "router", "plan-execute", "plan-execute", "response"]);
     assert.deepEqual(result.trace[0], { type: "summarize", content: "Summary: s\n\n", absorbed: 8, node: "context" });
   });
@@ -156,7 +156,7 @@ describe("runProductionGraph: context and metrics", () => {
 
   it("gives the agent memories, the stored summary, and the verbatim messages", async () => {
     const h = harness();
-    const step: SummarizationStep = { kind: "stored", summary: "s", rendered: "SUMMARY\n", absorbed: 8, droppedSecrets: 0, llmCalls: 1, promptTokens: 7, switches: [], modelUsed: null };
+    const step: SummarizationStep = { kind: "stored", summary: "s", rendered: "SUMMARY\n", absorbed: 8, droppedSecrets: 0, llmCalls: 1, promptTokens: 7, completionTokens: null, switches: [], modelUsed: null };
     const out = await h.run({ recalled: [{ id: 3, fact: "likes terse replies" }], verbatim, fallbackHistory, previousSummary: "OLD\n" }, { step });
     const text = h.inputs[0]!;
     assert.ok(text.indexOf("[memory 3]") < text.indexOf("SUMMARY"));
@@ -168,7 +168,7 @@ describe("runProductionGraph: context and metrics", () => {
   });
 
   it("falls back to the previous summary and capped messages when nothing was stored", async () => {
-    for (const step of [{ kind: "not_due" }, { kind: "failed", reason: "timeout", llmCalls: 1, promptTokens: null, switches: [], modelUsed: null }] as SummarizationStep[]) {
+    for (const step of [{ kind: "not_due" }, { kind: "failed", reason: "timeout", llmCalls: 1, promptTokens: null, completionTokens: null, switches: [], modelUsed: null }] as SummarizationStep[]) {
       const h = harness();
       const out = await h.run({ verbatim, fallbackHistory, previousSummary: "OLD\n" }, { step });
       assert.deepEqual(out.history, fallbackHistory);
@@ -180,14 +180,15 @@ describe("runProductionGraph: context and metrics", () => {
 
   it("sums the calls and tokens of the summarizer, the router, and the strategy", async () => {
     const h = harness();
-    const step: SummarizationStep = { kind: "stored", summary: "s", rendered: "S\n", absorbed: 8, droppedSecrets: 0, llmCalls: 1, promptTokens: 5, switches: [], modelUsed: null };
+    const step: SummarizationStep = { kind: "stored", summary: "s", rendered: "S\n", absorbed: 8, droppedSecrets: 0, llmCalls: 1, promptTokens: 5, completionTokens: 4, switches: [], modelUsed: null };
     const { result } = await h.run({}, { step });
     assert.equal(result.metrics.llmCalls, 1 + 1 + 3);
+    assert.equal(result.metrics.completionTokens, 4 + 2 + 7);
     assert.equal(result.metrics.promptTokens, 5 + 10 + 100);
   });
 
   it("counts a failed summarization's calls but adds no summarize event", async () => {
-    const { result } = await harness().run({}, { step: { kind: "failed", reason: "empty", llmCalls: 1, promptTokens: null, switches: [], modelUsed: null } });
+    const { result } = await harness().run({}, { step: { kind: "failed", reason: "empty", llmCalls: 1, promptTokens: null, completionTokens: null, switches: [], modelUsed: null } });
     assert.equal(result.metrics.llmCalls, 1 + 1 + 3);
     assert.ok(!result.trace.some((event) => event.type === "summarize"));
   });
@@ -233,7 +234,7 @@ describe("runProductionGraph: model fallback", () => {
     run: async () => ({ ...done(TRACES.react), metrics: { ...metrics(2), modelUsed } }),
   });
   const routerWith = (switches: { from: string; to: string; error: string }[], modelUsed: string | null): Router => ({
-    route: async () => ({ decision, llmCalls: 2, promptTokens: null, switches, modelUsed }),
+    route: async () => ({ decision, llmCalls: 2, promptTokens: null, completionTokens: null, switches, modelUsed }),
   });
   const runWith = (router: Router, strategy: ReasoningStrategy, step: SummarizationStep = { kind: "not_due" }) =>
     runProductionGraph(
@@ -273,7 +274,7 @@ describe("runProductionGraph: model fallback", () => {
       absorbed: 8,
       droppedSecrets: 0,
       llmCalls: 2,
-      promptTokens: null,
+      promptTokens: null, completionTokens: null,
       switches: [{ from: "p", to: "f", error: "TimeoutError" }],
       modelUsed: "f",
     };
@@ -290,7 +291,7 @@ describe("runProductionGraph: model fallback", () => {
       kind: "failed",
       reason: "thrown",
       llmCalls: 2,
-      promptTokens: null,
+      promptTokens: null, completionTokens: null,
       switches: [{ from: "p", to: "f", error: "TimeoutError" }],
       modelUsed: null,
     };

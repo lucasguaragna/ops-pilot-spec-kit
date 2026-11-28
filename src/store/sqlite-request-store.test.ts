@@ -65,3 +65,38 @@ describe("SqliteRequestStore", () => {
     });
   });
 });
+
+describe("SqliteRequestStore: a database made before completion tokens", () => {
+  const dirs: string[] = [];
+  after(() => {
+    for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("gains the column on open, reads old rows as null, and opens again without failing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "opspilot-old-schema-"));
+    dirs.push(dir);
+    const file = join(dir, "old.db");
+    const oldSchema = REQUEST_SCHEMA.replace("  completion_tokens INTEGER,\n", "");
+    assert.notEqual(oldSchema, REQUEST_SCHEMA);
+    const old = new DatabaseSync(file);
+    old.exec(oldSchema);
+    old
+      .prepare(
+        "INSERT INTO requests (id, conversation_id, route, route_source, outcome, http_status, started_at, duration_ms, " +
+          "llm_calls, latency_ms, history_messages, recalled_memories, prompt_tokens, model_used, context_breakdown) " +
+          "VALUES (?, 'c', 'react', 'router', 'completed', 200, '2026-11-20T10:00:00.000Z', 5, 1, 4, 0, 0, 77, 'm', ?)",
+      )
+      .run("33333333-3333-4333-8333-333333333333", JSON.stringify({ system: 0, tools: 0, history: 0, memories: 0, message: 1, total: 1 }));
+    old.close();
+
+    const store = new SqliteRequestStore(file);
+    assert.equal(store.find("33333333-3333-4333-8333-333333333333")?.metrics?.completionTokens, null);
+    store.save(sampleRecord(), []);
+    assert.equal(store.find(sampleRecord().requestId)?.metrics?.completionTokens, 33);
+    store.close();
+
+    const again = new SqliteRequestStore(file);
+    assert.equal(again.listSince("2026-11-20T00:00:00.000Z").length, 2);
+    again.close();
+  });
+});

@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { RequestRecordObject, routeSourceMatchesRoute, routeSourceMatchesRouteIssue, UserId } from "../domain/schemas.ts";
+import { RequestRecordObject, routeSourceMatchesRoute, routeSourceMatchesRouteIssue, StatsReport, UserId } from "../domain/schemas.ts";
+import { DEFAULT_SINCE, SINCE_PATTERN_SOURCE } from "../stats/since.ts";
 import { NODE_NAMES, ROUTES } from "../graph/routing.ts";
 
 export const ChatRequest = z.object({
@@ -71,6 +72,8 @@ export const MetricsSchema = z.object({
   recalledMemories: Count,
   /** Real input tokens the provider reported over every model call of the run; null when none did. */
   promptTokens: Count.nullable(),
+  /** Real output tokens the provider reported over every model call of the run; null when none did. */
+  completionTokens: Count.nullable(),
   /** The model that answered the last finished call; null when no call did. */
   modelUsed: z.string().min(1).nullable(),
   /** Estimates (characters / 4) of the starting context by source. HTTP-only, like historyMessages. */
@@ -161,3 +164,20 @@ export const LookupErrorReply = z.discriminatedUnion("error", [
   z.object({ error: z.literal("internal"), message: z.string() }),
 ]);
 export type LookupErrorReply = z.infer<typeof LookupErrorReply>;
+
+/** The query of GET /stats. A repeated or empty `since` fails the pattern; an absent one means 24h. */
+export const StatsQuery = z.object({
+  since: z.string().regex(new RegExp(SINCE_PATTERN_SOURCE), "since must be a whole number followed by m, h, or d, for example 24h").default(DEFAULT_SINCE),
+});
+export type StatsQuery = z.infer<typeof StatsQuery>;
+
+/** The body of a 200 from GET /stats. */
+export const StatsReply = StatsReport;
+export type StatsReply = z.infer<typeof StatsReply>;
+
+/** The error bodies of GET /stats. Like the lookup, they carry no request id. */
+export const StatsErrorReply = z.discriminatedUnion("error", [
+  z.object({ error: z.literal("invalid_query"), message: z.string(), issues: z.array(Issue) }),
+  z.object({ error: z.literal("internal"), message: z.string() }),
+]);
+export type StatsErrorReply = z.infer<typeof StatsErrorReply>;

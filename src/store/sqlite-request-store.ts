@@ -36,12 +36,15 @@ CREATE TABLE IF NOT EXISTS requests (
   history_messages INTEGER,
   recalled_memories INTEGER,
   prompt_tokens INTEGER,
+  completion_tokens INTEGER,
   model_used TEXT,
   context_breakdown TEXT CHECK (context_breakdown IS NULL OR json_valid(context_breakdown)),
   CHECK ((route IS NULL) = (route_source IS NULL)),
   CHECK ((error_name IS NULL) = (error_message IS NULL)),
   CHECK ((llm_calls IS NULL) = (context_breakdown IS NULL))
 ) STRICT;
+
+CREATE INDEX IF NOT EXISTS requests_started_at ON requests(started_at);
 
 CREATE TABLE IF NOT EXISTS trace_events (
   request_id TEXT NOT NULL REFERENCES requests(id),
@@ -77,6 +80,7 @@ export const recordFromRow = (row: Row): RequestRecord =>
             historyMessages: row.history_messages,
             recalledMemories: row.recalled_memories,
             promptTokens: row.prompt_tokens,
+            completionTokens: row.completion_tokens ?? null,
             modelUsed: row.model_used,
             contextBreakdown: JSON.parse(String(row.context_breakdown)),
           },
@@ -103,18 +107,20 @@ export class SqliteRequestStore implements RequestStore {
   private readonly insertEvent: StatementSync;
   private readonly selectRequest: StatementSync;
   private readonly selectEvents: StatementSync;
+  private readonly selectSince: StatementSync;
 
   constructor(pathOrDb: string | DatabaseSync) {
     this.db = typeof pathOrDb === "string" ? new DatabaseSync(pathOrDb) : pathOrDb;
     try {
       this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
       this.db.exec(REQUEST_SCHEMA);
+      this.addMissingColumns();
 
       this.insertRequest = this.db.prepare(
         "INSERT INTO requests (id, conversation_id, route, route_source, outcome, http_status, started_at, " +
           "duration_ms, error_name, error_message, llm_calls, latency_ms, history_messages, recalled_memories, " +
-          "prompt_tokens, model_used, context_breakdown) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "prompt_tokens, completion_tokens, model_used, context_breakdown) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       );
       this.insertEvent = this.db.prepare(
         "INSERT INTO trace_events (request_id, position, node, type, payload) VALUES (?, ?, ?, ?, ?)",
@@ -122,14 +128,31 @@ export class SqliteRequestStore implements RequestStore {
       this.selectRequest = this.db.prepare(
         "SELECT id, conversation_id, route, route_source, outcome, http_status, started_at, duration_ms, " +
           "error_name, error_message, llm_calls, latency_ms, history_messages, recalled_memories, " +
-          "prompt_tokens, model_used, context_breakdown FROM requests WHERE id = ?",
+          "prompt_tokens, completion_tokens, model_used, context_breakdown FROM requests WHERE id = ?",
       );
       this.selectEvents = this.db.prepare(
         "SELECT position, node, type, payload FROM trace_events WHERE request_id = ? ORDER BY position",
       );
+      this.selectSince = this.db.prepare(
+        "SELECT id, conversation_id, route, route_source, outcome, http_status, started_at, duration_ms, " +
+          "error_name, error_message, llm_calls, latency_ms, history_messages, recalled_memories, " +
+          "prompt_tokens, completion_tokens, model_used, context_breakdown FROM requests " +
+          "WHERE started_at >= ? ORDER BY started_at, id",
+      );
     } catch (error) {
       this.db.close();
       throw error;
+    }
+  }
+
+  /**
+   * A database created before a column existed keeps its old table, because `CREATE TABLE IF NOT
+   * EXISTS` never alters one. Adds the columns it lacks, so opening stays safe on any file.
+   */
+  private addMissingColumns(): void {
+    const columns = this.db.prepare("PRAGMA table_info(requests)").all().map((row) => String(row.name));
+    if (!columns.includes("completion_tokens")) {
+      this.db.exec("ALTER TABLE requests ADD COLUMN completion_tokens INTEGER");
     }
   }
 
@@ -157,6 +180,7 @@ export class SqliteRequestStore implements RequestStore {
         m?.historyMessages ?? null,
         m?.recalledMemories ?? null,
         m?.promptTokens ?? null,
+        m?.completionTokens ?? null,
         m?.modelUsed ?? null,
         m === null ? null : JSON.stringify(m.contextBreakdown),
       );
@@ -169,6 +193,10 @@ export class SqliteRequestStore implements RequestStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  listSince(startIso: string): RequestRecord[] {
+    return this.selectSince.all(startIso).map(recordFromRow);
   }
 
   find(requestId: string): (RequestRecord & { trace: StoredTraceEvent[] }) | undefined {

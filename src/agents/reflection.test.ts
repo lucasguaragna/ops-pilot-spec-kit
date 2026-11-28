@@ -32,7 +32,7 @@ function completed(
   llmCalls = 2,
   promptTokens: number | null = null,
 ): RunResult {
-  return { stopReason: "completed", answer, trace, metrics: { llmCalls, latencyMs: 0, promptTokens, modelUsed: null } };
+  return { stopReason: "completed", answer, trace, metrics: { llmCalls, latencyMs: 0, promptTokens, completionTokens: null, modelUsed: null } };
 }
 
 /** A strategy that returns scripted results in order, repeating the last, and records its inputs. */
@@ -155,7 +155,7 @@ describe("withReflection", () => {
       stopReason: "iteration_limit",
       answer: null,
       trace: openTrace.slice(0, 2),
-      metrics: { llmCalls: 4, latencyMs: 0, promptTokens: null, modelUsed: null },
+      metrics: { llmCalls: 4, latencyMs: 0, promptTokens: null, completionTokens: null, modelUsed: null },
     };
     const { model, result } = reflect([limited], [approve]);
     const run = await result;
@@ -241,7 +241,7 @@ describe("withReflection", () => {
       answer: null,
       error: { name: "Error", message: "provider down" },
       trace: [],
-      metrics: { llmCalls: 1, latencyMs: 0, promptTokens: null, modelUsed: null },
+      metrics: { llmCalls: 1, latencyMs: 0, promptTokens: null, completionTokens: null, modelUsed: null },
     };
     const { result } = reflect([completed("Opened INC-001", openTrace), failed], [reject, approve]);
     const run = await result;

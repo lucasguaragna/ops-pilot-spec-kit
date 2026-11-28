@@ -105,7 +105,7 @@ describe("POST /chat: request id on every reply (US1)", () => {
       answer: null,
       error: { name: "Error", message: "Provider returned 503" },
       trace: [{ type: "thought", content: "trying" }],
-      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, modelUsed: null },
+      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, completionTokens: null, modelUsed: null },
     });
     const baseUrl = await startServer(settingsFor({ react: failing }));
     const response = await postChatRaw(baseUrl, validBody);
@@ -161,7 +161,7 @@ const failedRun = () =>
     answer: null,
     error: { name: "Error", message: "Provider returned 503" },
     trace: [{ type: "thought", content: "trying" }],
-    metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, modelUsed: null },
+    metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, completionTokens: null, modelUsed: null },
   });
 
 class ExplodingConversations extends FakeConversationStore {
@@ -252,7 +252,7 @@ describe("GET /requests/:id: lookup after a reply (US2)", () => {
       answer: null,
       error: { name: "Error", message: `provider said ${secret}` },
       trace: [],
-      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, modelUsed: null },
+      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, completionTokens: null, modelUsed: null },
     });
     for (const extra of [{ conversations: new LeakyConversations() }, {}]) {
       const requests = new FakeRequestStore();
@@ -333,7 +333,7 @@ function markedStrategy() {
       { type: "observation", tool: "list_alerts", content: MARK.tool },
       { type: "answer", content: MARK.answer },
     ],
-    metrics: { llmCalls: 2, latencyMs: 15, promptTokens: 42, modelUsed: "test/model" },
+    metrics: { llmCalls: 2, latencyMs: 15, promptTokens: 42, completionTokens: null, modelUsed: "test/model" },
   });
 }
 
@@ -408,7 +408,7 @@ describe("JSON log lines (US3)", () => {
       answer: null,
       error: { name: "RunError", message: MARK.error, cause: "RateLimitError" },
       trace: [{ type: "thought", content: MARK.answer }],
-      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, modelUsed: null },
+      metrics: { llmCalls: 1, latencyMs: 5, promptTokens: null, completionTokens: null, modelUsed: null },
     });
     const baseUrl = await startServer(settingsFor({ react: failing }, { logger: capture.logger }));
     const reply = await postChatRaw(baseUrl, { message: MARK.message });

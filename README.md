@@ -254,7 +254,7 @@ Every `/chat` request is stored, including failed ones:
   "startedAt": "2026-11-25T19:20:01.123Z",
   "durationMs": 2310,
   "error": null,
-  "metrics": { "llmCalls": 3, "latencyMs": 2280, "promptTokens": 1840, … },
+  "metrics": { "llmCalls": 3, "latencyMs": 2280, "promptTokens": 1840, "completionTokens": 210, … },
   "trace": [
     { "position": 0, "node": "router", "type": "route", "route": "react", "reason": "…", "source": "router" },
     { "position": 1, "node": "react", "type": "action", "tool": "list_alerts", "args": { "status": "firing" } },
@@ -265,6 +265,26 @@ Every `/chat` request is stored, including failed ones:
 
 - A malformed id gives 400: `{ "error": "invalid_params", "message": "The request id is invalid", "issues": [ … ] }`.
 - An unknown id gives 404: `{ "error": "request_not_found", "message": "Request not found: 6f1c…", "requestId": "6f1c…" }`.
+
+### Usage stats
+
+`GET /stats?since=24h` summarizes the stored `/chat` requests of a recent window: requests, errors,
+prompt, completion and total tokens, estimated cost in USD, and the p50 and p95 of their duration,
+for all requests and split by route and by model.
+
+```bash
+curl -s 'localhost:3000/stats?since=24h' | jq '.overall'
+```
+
+- `since` is a positive whole number followed by `m`, `h`, or `d` (`15m`, `24h`, `7d`); the default is `24h`.
+  Anything else gives 400 `{ "error": "invalid_query", … }`.
+- An error is any outcome other than `completed` and `iteration_limit`.
+- A model whose name ends in `:free` costs 0. A paid model with no price in `src/stats/prices.ts` adds nothing
+  to `costUsd` and is counted in `unpricedRequests`, so the total is never silently low. `MODEL_PRICES` starts
+  empty: add the price (USD per million tokens) of your model from the provider's pricing page.
+- Requests with no route or no model are grouped under `unknown`, so each split adds up to `overall`.
+- Records stored before completion tokens existed count them as 0.
+- It is read-only and not a chat request: no request id, no stored record, no log line.
 
 ### JSON logs
 
@@ -475,6 +495,7 @@ validation steps are in [specs/006-mcp-server/quickstart.md](specs/006-mcp-serve
 | `src/store/` | `OpsStore` interface, SQLite and in-memory stores, seed data and the `seed` script |
 | `src/domain/` | Types, zod schemas and domain errors |
 | `src/trace/` | Builds and formats the run trace from the agent messages |
+| `src/stats/` | Pure usage-stats logic: `since` parsing, percentiles, prices and `computeStats` |
 | `src/testing/` | Scripted chat model so tests run without a real LLM |
 | `src/arena.ts`, `src/bench.ts` | Strategy comparison and scoring CLIs |
 | `specs/` | One folder per feature: spec, plan, research, data model, contracts, quickstart and tasks |

@@ -4,7 +4,7 @@ import type { SummarizationStep } from "../agents/history-summarizer.ts";
 import { composeInput } from "../agents/history.ts";
 import { fallbackEvents } from "../agents/llm-counter.ts";
 import { composeMemoryInput } from "../agents/memories.ts";
-import { addPromptTokens } from "../context/tokens.ts";
+import { addCompletionTokens, addPromptTokens } from "../context/tokens.ts";
 import type { Memory, NewMessage } from "../domain/schemas.ts";
 import type { NodeTraceEvent, ReasoningStrategy, Route, RouteDecision, RunResult } from "../domain/types.ts";
 import { finalizeTrace, tagNode } from "./node-trace.ts";
@@ -62,6 +62,7 @@ const GraphState = Annotation.Root({
   trace: Annotation<NodeTraceEvent[]>({ reducer: (a, b) => a.concat(b), default: () => [] }),
   llmCalls: Annotation<number>({ reducer: (a, b) => a + b, default: () => 0 }),
   promptTokens: Annotation<number | null>({ reducer: addPromptTokens, default: () => null }),
+  completionTokens: Annotation<number | null>({ reducer: addCompletionTokens, default: () => null }),
   // The model of the newest call that got an answer; a node that had none keeps the earlier value.
   modelUsed: Annotation<string | null>({ reducer: (earlier, latest) => latest ?? earlier, default: () => null }),
 });
@@ -100,6 +101,7 @@ export async function runProductionGraph(
       ),
       llmCalls: step.kind === "not_due" ? 0 : step.llmCalls,
       promptTokens: step.kind === "not_due" ? null : step.promptTokens,
+      completionTokens: step.kind === "not_due" ? null : step.completionTokens,
       modelUsed: step.kind === "not_due" ? null : step.modelUsed,
     };
   };
@@ -112,6 +114,7 @@ export async function runProductionGraph(
             decision: decideRoute({ kind: "override", route: state.override }),
             llmCalls: 0,
             promptTokens: null,
+            completionTokens: null,
             switches: [],
             modelUsed: null,
           };
@@ -121,6 +124,7 @@ export async function runProductionGraph(
       trace: tagNode([...fallbackEvents(spent.switches), { type: "route", ...decision }], "router"),
       llmCalls: spent.llmCalls,
       promptTokens: spent.promptTokens,
+      completionTokens: spent.completionTokens,
       modelUsed: spent.modelUsed,
     };
   };
@@ -132,13 +136,14 @@ export async function runProductionGraph(
       trace: finalizeTrace(route, result),
       llmCalls: result.metrics.llmCalls,
       promptTokens: result.metrics.promptTokens,
+      completionTokens: result.metrics.completionTokens,
       modelUsed: result.metrics.modelUsed,
     };
   };
 
   const responseNode = (state: State) => {
     const strategy = state.strategyResult as RunResult;
-    const metrics = { llmCalls: state.llmCalls, latencyMs: 0, promptTokens: state.promptTokens, modelUsed: state.modelUsed };
+    const metrics = { llmCalls: state.llmCalls, latencyMs: 0, promptTokens: state.promptTokens, completionTokens: state.completionTokens, modelUsed: state.modelUsed };
     return { result: { ...strategy, trace: state.trace, metrics } as RunResult<NodeTraceEvent> };
   };
 
