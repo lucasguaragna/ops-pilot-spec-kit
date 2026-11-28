@@ -35,12 +35,23 @@ npm run dev | tee /tmp/opspilot.log
 In another terminal:
 
 ```bash
-curl -si localhost:3000/chat -H 'content-type: application/json' \
-  -d '{"message":"Which alerts are firing?"}' | tee /tmp/reply.txt
-ID=$(grep -i '^x-request-id:' /tmp/reply.txt | tr -d '\r' | cut -d' ' -f2)
+curl -s -D /tmp/headers.txt -o /tmp/reply.json localhost:3000/chat \
+  -H 'content-type: application/json' -d '{"message":"Which alerts are firing?"}'
+ID=$(grep -i '^x-request-id:' /tmp/headers.txt | tr -d '\r' | cut -d' ' -f2)
+
+echo "== reply";  head -1 /tmp/headers.txt | tr -d '\r'
+echo "header id: $ID"
+echo "body id:   $(jq -r .requestId /tmp/reply.json)"
+
+echo "== stored record"
 curl -s localhost:3000/requests/$ID | jq '{outcome, httpStatus, route, metrics, n: (.trace | length)}'
+
+echo "== log lines"
 grep "\"requestId\":\"$ID\"" /tmp/opspilot.log | jq -c '{event, node, type, tool}'
 ```
+
+The reply body goes to `/tmp/reply.json` instead of the terminal, so the output is three short
+sections: the status line with both ids, the stored record, and the log lines.
 
 Expected results:
 
