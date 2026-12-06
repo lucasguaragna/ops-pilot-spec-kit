@@ -130,3 +130,40 @@ export class InvalidSinceError extends Error {
     this.name = "InvalidSinceError";
   }
 }
+
+/** A new chat message for a conversation whose write action still waits for a decision. */
+export class ApprovalPendingError extends Error {
+  constructor(
+    readonly conversationId: string,
+    readonly actionId: string,
+  ) {
+    super(`Conversation ${conversationId} has a pending action: ${actionId}`);
+    this.name = "ApprovalPendingError";
+  }
+}
+
+export class ApprovalNotFoundError extends Error {
+  constructor(readonly actionId: string) {
+    super(`Pending action not found: ${actionId}`);
+    this.name = "ApprovalNotFoundError";
+  }
+}
+
+/** The action already has a decision; a second one is refused. */
+export class ApprovalDecidedError extends Error {
+  constructor(
+    readonly actionId: string,
+    readonly state: "approved" | "denied" | "expired",
+  ) {
+    super(`Pending action ${actionId} is already ${state}`);
+    this.name = "ApprovalDecidedError";
+  }
+}
+
+/** Nobody decided in time; the action can no longer run. */
+export class ApprovalExpiredError extends Error {
+  constructor(readonly actionId: string) {
+    super(`Pending action expired: ${actionId}`);
+    this.name = "ApprovalExpiredError";
+  }
+}

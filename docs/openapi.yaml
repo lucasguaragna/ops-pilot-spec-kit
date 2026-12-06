@@ -54,6 +54,22 @@ info:
     rejects it and the answer is regenerated. This costs extra model calls and time, and it fixes the
     text only: it never undoes a change a tool already made.
 
+    ## Human approval
+
+    The two write tools never run on their own. When the agent calls `open_incident` or
+    `resolve_incident`, the run pauses and `POST /chat` replies `202` with the `pendingAction` (its
+    id, tool, arguments, and `expiresAt`, 15 minutes later). `POST /approvals/{id}` with
+    `{"decision":"approve"}` runs that tool once, with exactly those arguments, and then replays the
+    message so the agent finishes its answer; `{"decision":"deny"}` tells the agent the action was
+    refused. The replay can pause again on the next write (another `202`). While a conversation has a
+    pending action, a new `POST /chat` for it is refused with `409`. Read-only tools never pause.
+
+    ## Browser access (CORS)
+
+    Browsers may read replies only from the origins listed in `OPSPILOT_CORS_ORIGINS`
+    (comma-separated, default `http://localhost:5173`, the war room's dev server). Allowed replies
+    expose the `X-Request-Id` header. CORS is not authentication: other clients are not affected.
+
     ## Limits and safety
 
     - **No authentication.** Anyone who can reach the port can read data and open or resolve
@@ -111,11 +127,12 @@ paths:
         5. The agent runs for at most 180 seconds, with the history ahead of the message. If it is
            still running, it is cancelled and the reply is `504`; no model or tool call starts after
            that.
-        6. The result is mapped to a status: `200` when the run finished, `502` when the run failed.
-           A run that finished with an answer is saved to the conversation.
+        6. The result is mapped to a status: `200` when the run finished, `202` when it paused before a
+           write tool (see `POST /approvals/{id}`), `502` when the run failed. A run that finished
+           with an answer is saved to the conversation.
 
-        **Side effects:** the agent may open or resolve incidents. Calling this endpoint twice with the
-        same request can create two incidents; the endpoint is **not idempotent**.
+        **Side effects:** none without a human decision. A write tool call pauses the run with `202`;
+        only `POST /approvals/{id}` runs it.
 
         **Request id:** every reply, whatever its status, carries a `requestId` in the body and the
         same value in the `X-Request-Id` header. A client-sent `X-Request-Id` is ignored. Use the id
@@ -251,6 +268,40 @@ paths:
                       completionTokens: 1225
                       modelUsed: openai/gpt-4o-mini
                       contextBreakdown: { system: 210, tools: 380, history: 80, memories: 0, message: 9, total: 679 }
+        '202':
+          description: |
+            The agent called a write tool (`open_incident` or `resolve_incident`) and the run paused
+            before it ran. Nothing was changed and nothing was saved to the conversation. Decide with
+            `POST /approvals/{id}` before `expiresAt`; the trace ends with the `approval_request` event.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalReply'
+              example:
+                requestId: 6f1c2a9e-8b0d-4c7e-9f3a-2d5b7e1c4a90
+                conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
+                status: awaiting_approval
+                pendingAction:
+                  actionId: 7b0c2f1e-4a43-4c8e-9f3a-2d5b7e1c4a91
+                  tool: resolve_incident
+                  args: { id: INC-001, summary: Rolled back deploy 4812 }
+                  expiresAt: '2026-11-28T18:15:00.000Z'
+                trace:
+                  - { node: router, type: route, route: react, reason: One action, source: router }
+                  - { node: react, type: action, tool: resolve_incident, args: { id: INC-001, summary: Rolled back deploy 4812 } }
+                  - { node: react, type: approval_request, actionId: 7b0c2f1e-4a43-4c8e-9f3a-2d5b7e1c4a91, tool: resolve_incident, args: { id: INC-001, summary: Rolled back deploy 4812 } }
+                metrics:
+                  llmCalls: 1
+                  latencyMs: 2100
+                  historyMessages: 0
+                  recalledMemories: 0
+                  promptTokens: null
+                  completionTokens: null
+                  modelUsed: null
+                  contextBreakdown: { system: 210, tools: 380, history: 0, memories: 0, message: 9, total: 599 }
         '400':
           description: |
             The body is not valid. Nothing ran. `issues` lists each problem with the path of the
@@ -305,6 +356,17 @@ paths:
                 error: conversation_not_found
                 message: 'Conversation not found: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10'
                 conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
+        '409':
+          description: The conversation has a pending action. Approve or deny it first, or wait until it expires.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApprovalPendingError'
+                  - $ref: '#/components/schemas/RequestIdField'
         '422':
           description: |
             The body is well formed but `strategy` is not a known name. Names are case sensitive
@@ -442,6 +504,94 @@ paths:
                 message: The run did not finish within 180000 ms
                 timeoutMs: 180000
                 conversationId: 3f0c1f6e-8d1e-4c43-9c8e-5f0a3b2d9a10
+
+  /approvals/{id}:
+    post:
+      tags: [Chat]
+      operationId: postApproval
+      summary: Approve or deny the write action a run paused on
+      description: |
+        Decides one pending action from a `202`. **Approve** runs the held tool once, with the
+        arguments shown in the `202`, stores its result, and replays the original message in the same
+        conversation: the agent sees the result and finishes its answer. **Deny** runs nothing; the
+        replay tells the agent the action was refused. The reply has the same shapes as `POST /chat`:
+        `200` with the answer (its trace starts with the `approval_decision` event), another `202`
+        when the replay calls a different write tool, or a run error. On approve the tool has already
+        run even if the replay fails.
+
+        Each decision is its own request, with its own `requestId`, record, and timeout.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The `pendingAction.actionId` of the `202`.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionRequest'
+            examples:
+              approve: { value: { decision: approve } }
+              deny: { value: { decision: deny } }
+      responses:
+        '200':
+          description: The replay answered.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatReplyWithId'
+        '202':
+          description: The replay paused again, on the next write tool of the same request.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApprovalReply'
+        '400':
+          description: The id is not a UUID, or `decision` is not `approve` or `deny`.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/InvalidBodyError'
+                  - $ref: '#/components/schemas/RequestIdField'
+        '404':
+          description: No pending action has this id.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApprovalNotFoundError'
+                  - $ref: '#/components/schemas/RequestIdField'
+        '409':
+          description: The action was already approved or denied. Nothing ran again.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApprovalDecidedError'
+                  - $ref: '#/components/schemas/RequestIdField'
+        '410':
+          description: Nobody decided within 15 minutes. The action is dropped and never runs.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ApprovalExpiredError'
+                  - $ref: '#/components/schemas/RequestIdField'
+        '502':
+          description: The replay failed. See `POST /chat`.
+        '503':
+          description: No model could answer the replay. See `POST /chat`.
+        '504':
+          description: The replay did not finish in time. See `POST /chat`.
 
   /requests/{id}:
     get:
@@ -732,6 +882,10 @@ components:
           the events of the fallback model's answer. Absent when no call fell back.
         - `answer`: a candidate or final answer. With reflection there can be several; the last one
           is the reply's `answer`, and it comes from the `response` node.
+        - `approval_request`: the run paused before a write tool (`actionId`, `tool`, `args`). Last
+          event of a `202`.
+        - `approval_decision`: the engineer's decision on `actionId` (`approved` or `denied`, with the
+          tool's `result` when approved). First event of the reply of `POST /approvals/{id}`.
 
         Every event also has `node`, the graph step that produced it: `context`, `router`, `react`,
         `plan-execute`, `reflect` or `response`.
@@ -744,6 +898,8 @@ components:
         - $ref: '#/components/schemas/AnswerEvent'
         - $ref: '#/components/schemas/RouteEvent'
         - $ref: '#/components/schemas/FallbackEvent'
+        - $ref: '#/components/schemas/ApprovalRequestEvent'
+        - $ref: '#/components/schemas/ApprovalDecisionEvent'
       discriminator:
         propertyName: type
         mapping:
@@ -755,6 +911,54 @@ components:
           answer: '#/components/schemas/AnswerEvent'
           route: '#/components/schemas/RouteEvent'
           fallback: '#/components/schemas/FallbackEvent'
+          approval_request: '#/components/schemas/ApprovalRequestEvent'
+          approval_decision: '#/components/schemas/ApprovalDecisionEvent'
+
+    ApprovalRequestEvent:
+      type: object
+      required: [type, actionId, tool, args]
+      properties:
+        type: { type: string, const: approval_request }
+        actionId: { type: string, format: uuid }
+        tool: { type: string, enum: [open_incident, resolve_incident] }
+        args: { type: object, additionalProperties: true }
+
+    ApprovalDecisionEvent:
+      type: object
+      required: [type, actionId, decision]
+      properties:
+        type: { type: string, const: approval_decision }
+        actionId: { type: string, format: uuid }
+        decision: { type: string, enum: [approved, denied] }
+        result: { type: string, description: "The held tool's output. Only when approved." }
+
+    ApprovalReply:
+      description: The `202` of `POST /chat` and `POST /approvals/{id}`.
+      type: object
+      required: [requestId, conversationId, status, pendingAction, trace, metrics]
+      properties:
+        requestId: { type: string, format: uuid }
+        conversationId: { type: string }
+        status: { type: string, const: awaiting_approval }
+        pendingAction:
+          type: object
+          required: [actionId, tool, args, expiresAt]
+          properties:
+            actionId: { type: string, format: uuid }
+            tool: { type: string, enum: [open_incident, resolve_incident] }
+            args: { type: object, additionalProperties: true }
+            expiresAt: { type: string, format: date-time, description: "15 minutes after the pause." }
+        trace:
+          type: array
+          items: { $ref: '#/components/schemas/TraceEvent' }
+        metrics: { $ref: '#/components/schemas/Metrics' }
+
+    DecisionRequest:
+      type: object
+      required: [decision]
+      additionalProperties: false
+      properties:
+        decision: { type: string, enum: [approve, deny] }
 
     FallbackEvent:
       type: object
@@ -1062,6 +1266,40 @@ components:
         error: { type: string, const: conversation_not_found }
         message: { type: string }
         conversationId: { type: string, description: "The id that was sent." }
+
+    ApprovalPendingError:
+      type: object
+      required: [error, message, conversationId, actionId]
+      properties:
+        error: { type: string, const: approval_pending }
+        message: { type: string }
+        conversationId: { type: string }
+        actionId: { type: string, format: uuid }
+
+    ApprovalNotFoundError:
+      type: object
+      required: [error, message, actionId]
+      properties:
+        error: { type: string, const: approval_not_found }
+        message: { type: string }
+        actionId: { type: string }
+
+    ApprovalDecidedError:
+      type: object
+      required: [error, message, actionId, state]
+      properties:
+        error: { type: string, const: approval_decided }
+        message: { type: string }
+        actionId: { type: string }
+        state: { type: string, enum: [approved, denied, expired] }
+
+    ApprovalExpiredError:
+      type: object
+      required: [error, message, actionId]
+      properties:
+        error: { type: string, const: approval_expired }
+        message: { type: string }
+        actionId: { type: string }
 
     InternalError:
       type: object

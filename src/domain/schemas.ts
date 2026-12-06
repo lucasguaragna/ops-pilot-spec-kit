@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ROUTES, ROUTE_SOURCES } from "./types.ts";
+import { ROUTES, ROUTE_SOURCES, WRITE_TOOLS } from "./types.ts";
 
 export const Severity = z.enum(["low", "medium", "high", "critical"]);
 export type Severity = z.infer<typeof Severity>;
@@ -210,6 +210,11 @@ export const REQUEST_OUTCOMES = [
   "model_unavailable",
   "timeout",
   "internal",
+  "awaiting_approval",
+  "approval_pending",
+  "approval_not_found",
+  "approval_decided",
+  "approval_expired",
 ] as const;
 export const RequestOutcome = z.enum(REQUEST_OUTCOMES);
 export type RequestOutcome = z.infer<typeof RequestOutcome>;
@@ -322,3 +327,37 @@ export const StatsReport = z.object({
   byModel: z.array(ModelUsage),
 });
 export type StatsReport = z.infer<typeof StatsReport>;
+
+export const PENDING_ACTION_STATES = ["pending", "approved", "denied", "expired"] as const;
+export const PendingActionState = z.enum(PENDING_ACTION_STATES);
+export type PendingActionState = z.infer<typeof PendingActionState>;
+
+/**
+ * A write tool call held for the engineer's decision. `result` exists only once approved, and
+ * `decidedAt` only once the action left `pending`; the table mirrors both rules with CHECKs.
+ */
+export const PendingAction = z
+  .object({
+    actionId: z.uuid(),
+    conversationId: z.string().min(1),
+    requestId: z.string().min(1),
+    previousActionId: z.uuid().nullable(),
+    message: z.string().min(1),
+    strategy: z.string().min(1).nullable(),
+    userId: z.string().min(1).nullable(),
+    tool: z.enum(WRITE_TOOLS),
+    args: z.record(z.string(), z.unknown()),
+    state: PendingActionState,
+    result: z.string().nullable(),
+    createdAt: z.iso.datetime(),
+    decidedAt: z.iso.datetime().nullable(),
+  })
+  .refine((action) => (action.state === "approved") === (action.result !== null), {
+    message: "result is set exactly when the action is approved",
+    path: ["result"],
+  })
+  .refine((action) => (action.state === "pending") === (action.decidedAt === null), {
+    message: "decidedAt is set exactly when the action is no longer pending",
+    path: ["decidedAt"],
+  });
+export type PendingAction = z.infer<typeof PendingAction>;

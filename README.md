@@ -81,6 +81,11 @@ Each feature has a folder in `specs/` with its spec, plan, tasks and contracts.
 | Context measurement | `metrics.promptTokens` is the real input token count the provider reported, and `metrics.contextBreakdown` estimates the starting context per source. `scripts/long-conversation.sh` prints both turn by turn | `010-context-measurement` |
 | History summarization | Messages that leave the 8-message window are merged into one short telegraphic summary stored in `conversation_summaries`. It is refreshed only on batch boundaries, never on every request, and a `summarize` trace event marks the request that refreshed it | `011-history-summarization` |
 | Unified graph | Every `POST /chat` request runs through one graph: `context`, `router`, one of `react` / `plan-execute` / `reflect`, then `response`. The router picks the strategy with one structured-output call (`route`, `reason`) and falls back to `react` if it fails; a `strategy` in the body skips it. Each trace event carries the `node` that produced it, and a `route` event says which strategy ran and who decided | `012-unified-graph` |
+| Model fallback | When the primary OpenRouter model fails after its retries, the same call goes once to `OPENROUTER_MODEL_FALLBACK`. A `fallback` trace event marks each switch, `metrics.modelUsed` names the model that answered, and a run with no model left returns `503 model_unavailable` | `013-model-fallback` |
+| Request trace logs | Every `POST /chat` gets a UUID (`X-Request-Id` and `requestId`). The request and its trace are saved in SQLite and read back with `GET /requests/:id`; the chat path logs one JSON line per event | `014-request-trace-logs` |
+| Usage stats | `GET /stats?since=24h` summarizes stored requests: requests, errors, tokens, cost, p50 and p95 duration, overall and by route and model | `015-usage-stats` |
+| War room | A single-screen web UI in `web/` to chat with the agent, see each answer's reasoning trace, and approve or deny `open_incident` and `resolve_incident` (they pause with a `202` until `POST /approvals/:id`) | `016-war-room-web` |
+| War room on Pages | `.github/workflows/pages.yml` tests, builds and publishes the war room to GitHub Pages on every `main` push that touches `web/`; pull requests run the checks only; the base path comes from `OPSPILOT_WEB_BASE` | `017-web-pages-deploy` |
 
 ### Tools
 
@@ -139,6 +144,11 @@ Fill in `OPENROUTER_API_KEY` and `OPENROUTER_MODEL` in `.env`. Add `OPENROUTER_M
 | `npm run seed` | Reset the database to the seed (deletes every incident) and print its counts |
 | `npm test` | Run the tests |
 | `npm run typecheck` | Type-check without emitting |
+| `npm run dev --prefix web` | Start the war room on `http://localhost:5173/opspilot/` |
+| `npm test --prefix web` | Run the war room tests |
+| `npm run typecheck --prefix web` | Type-check the war room |
+| `npm run build --prefix web` | Build the war room to `web/dist/` and check every asset is under the base path (`OPSPILOT_WEB_BASE`, default `/opspilot/`) |
+| `npm run preview --prefix web` | Serve the built war room on `http://localhost:4173` |
 
 ### Data
 
@@ -482,6 +492,41 @@ The full contract is in
 [specs/006-mcp-server/contracts/mcp-server.md](specs/006-mcp-server/contracts/mcp-server.md). The
 validation steps are in [specs/006-mcp-server/quickstart.md](specs/006-mcp-server/quickstart.md).
 
+## War room
+
+`web/` is the war room: a Vite + React + TypeScript page where an on-call engineer chats with the
+agent, opens a "see reasoning" panel for each answer, and approves or denies write tools. It talks
+to an OpsPilot API that you run yourself; set its address from the gear icon (default
+`http://localhost:3000`).
+
+Public address: <https://lucasguaragna.github.io/ops-pilot-spec-kit/>
+
+### Publishing
+
+`.github/workflows/pages.yml` ("Deploy war room to Pages") publishes it to GitHub Pages.
+
+- **One-time setting**: Settings → Pages → Source: **GitHub Actions**. Without it the Deploy step fails.
+- **What starts a run**: a push to `main` that changes `web/**` or the workflow file. Other commits start nothing.
+- **Pull requests**: they run the tests and the build, and never publish.
+- **By hand**: Actions → "Deploy war room to Pages" → Run workflow, on `main`.
+- **Checks**: `npm ci`, `npm test` and `npm run build` (type-check, bundle, asset check) run first. If any fails, nothing is published and the live site stays as it was.
+- **Base path**: the build uses `/<repository-name>/` (`OPSPILOT_WEB_BASE`), so a fork works without a rename. Locally the default is `/opspilot/`.
+- **Default API address** (optional): add the repository variable `OPSPILOT_API_URL` under Settings → Secrets and variables → Actions → Variables. It is not a secret: it ends up in the published JavaScript. If it is missing or invalid, the war room falls back to `http://localhost:3000`.
+- **Permissions**: the build job only reads the repository. Only the deploy job can write to Pages.
+
+### Connect the published page to your API
+
+The browser only lets the page read API replies from an allowed origin. Add the Pages origin (scheme and host, no path) to `OPSPILOT_CORS_ORIGINS` and start the API:
+
+```sh
+OPSPILOT_CORS_ORIGINS=http://localhost:5173,https://lucasguaragna.github.io npm run dev
+```
+
+Then open the published page, click the gear, and enter `http://localhost:3000`.
+
+- Without the origin in the list, the war room shows "cannot reach the API".
+- The page is served over https and the API over `http://localhost`, so the browser may ask you to allow access to the local network, or refuse it. If it refuses, serve the API over https.
+
 ## Project layout
 
 | Path | Purpose |
@@ -497,9 +542,11 @@ validation steps are in [specs/006-mcp-server/quickstart.md](specs/006-mcp-serve
 | `src/trace/` | Builds and formats the run trace from the agent messages |
 | `src/stats/` | Pure usage-stats logic: `since` parsing, percentiles, prices and `computeStats` |
 | `src/testing/` | Scripted chat model so tests run without a real LLM |
+| `web/` | The war room (Vite + React + TypeScript). `web/config/` holds the build-time base path and asset check |
 | `src/arena.ts`, `src/bench.ts` | Strategy comparison and scoring CLIs |
 | `specs/` | One folder per feature: spec, plan, research, data model, contracts, quickstart and tasks |
 | `docs/` | OpenAPI file, Insomnia collection, reference code samples (`code-examples/`) and the prompt log (`prompts/`) |
+| `.github/workflows/pages.yml` | Publishes the war room to GitHub Pages |
 | `.mcp.json`, `.vscode/mcp.json` | MCP server registration for Claude Code and VS Code |
 | `CLAUDE.md` | Instructions for Claude Code |
 | `.claude/` | Permissions, the prompt hook and Spec Kit skills |

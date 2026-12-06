@@ -30,6 +30,12 @@ function formatBody(event: TraceEvent): string {
       return `[summarize] (${event.absorbed} messages): ${event.content.trimEnd()}`;
     case "plan":
       return ["[plan]", ...event.steps.map((step, index) => `  ${index + 1}. ${step}`)].join("\n");
+    case "approval_request":
+      return `[approval_request] ${event.tool} ${JSON.stringify(event.args)} (${event.actionId})`;
+    case "approval_decision":
+      return event.result === undefined
+        ? `[approval_decision] ${event.decision} (${event.actionId})`
+        : `[approval_decision] ${event.decision} (${event.actionId}): ${event.result}`;
   }
 }
 

@@ -91,6 +91,10 @@ export function traceEventFields(
       return { route: event.route, source: event.source };
     case "fallback":
       return { from: event.from, to: event.to, error: event.error };
+    case "approval_request":
+      return { actionId: event.actionId, tool: event.tool };
+    case "approval_decision":
+      return { actionId: event.actionId, decision: event.decision };
     default:
       return assertNever(event);
   }

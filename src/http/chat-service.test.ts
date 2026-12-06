@@ -8,6 +8,7 @@ import type { NewMessage } from "../domain/schemas.ts";
 import type { ReasoningStrategy, RunResult } from "../domain/types.ts";
 import { captureLogger, silentLogger } from "../testing/capture-logger.ts";
 import { FakeRequestStore } from "../testing/fake-request-store.ts";
+import { FakePendingActionStore } from "../testing/fake-pending-action-store.ts";
 import { FakeConversationStore } from "../testing/fake-conversation-store.ts";
 import { composeInput, historyBlock } from "../agents/history.ts";
 import { renderSummary, summaryMessages } from "../agents/history-summarizer.ts";
@@ -107,6 +108,7 @@ function serviceSettings(strategy: ReasoningStrategy, conversations: FakeConvers
     conversations,
     memories: new FakeMemoryStore({ embedder: new FakeEmbedder() }),
     requests: new FakeRequestStore(),
+    pendingActions: new FakePendingActionStore(),
     logger: silentLogger,
     ...extra,
   });
@@ -369,6 +371,7 @@ describe("runChat: summarization", () => {
       conversations: store,
       memories: new FakeMemoryStore({ embedder: new FakeEmbedder() }),
       requests: new FakeRequestStore(),
+      pendingActions: new FakePendingActionStore(),
       logger: silentLogger,
       ...extra,
     });

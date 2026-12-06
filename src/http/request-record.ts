@@ -1,16 +1,18 @@
 import { RequestRecord, type RequestOutcome } from "../domain/schemas.ts";
 import type { NodeTraceEvent, Route, RouteSource } from "../domain/types.ts";
 import type { RequestContext } from "./request-context.ts";
-import type { ChatErrorReply, ChatReplyWithId } from "./schemas.ts";
+import type { ApprovalReplyWithId, ChatErrorReply, ChatReplyWithId } from "./schemas.ts";
 
-type ReplyBody = ChatReplyWithId | ChatErrorReply;
+type ReplyBody = ChatReplyWithId | ApprovalReplyWithId | ChatErrorReply;
 
 /** Outcomes whose record carries the thrown error (research R4). */
 const OUTCOMES_WITH_ERROR: readonly RequestOutcome[] = ["run_failed", "model_unavailable", "internal"];
 
-/** A 200 body names its outcome in `stopReason`; an error body names it in `error`. */
+/** A 200 body names its outcome in `stopReason`, a 202 in `status`, and an error body in `error`. */
 export function outcomeOf(body: ReplyBody): RequestOutcome {
-  return "error" in body ? body.error : body.stopReason;
+  if ("error" in body) return body.error;
+  if ("status" in body) return body.status;
+  return body.stopReason;
 }
 
 /** The route and its source from the first `route` event; both null when the trace has none. */

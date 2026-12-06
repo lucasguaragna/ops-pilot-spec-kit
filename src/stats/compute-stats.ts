@@ -10,8 +10,8 @@ import {
 import { percentile } from "./percentile.ts";
 import { priceOf, type Prices } from "./prices.ts";
 
-/** Outcomes that are not errors: the run answered, or stopped at the iteration limit with a 200. */
-const SUCCESS_OUTCOMES: ReadonlySet<string> = new Set(["completed", "iteration_limit"]);
+/** Outcomes that are not errors: the run answered, stopped at the iteration limit, or paused for approval. */
+const SUCCESS_OUTCOMES: ReadonlySet<string> = new Set(["completed", "iteration_limit", "awaiting_approval"]);
 
 const MICRO = 1_000_000;
 const roundCost = (usd: number): number => Math.round(usd * MICRO) / MICRO;
