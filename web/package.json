@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 5173",
-    "build": "tsc --noEmit && vite build && node scripts/check-base.mjs",
-    "check:base": "node scripts/check-base.mjs",
+    "build": "tsc --noEmit && vite build && tsx scripts/check-base.ts",
+    "check:base": "tsx scripts/check-base.ts",
     "preview": "vite preview --port 4173",
-    "test": "node --import tsx --test \"src/**/*.test.ts\"",
+    "test": "node --import tsx --test \"src/**/*.test.ts\" \"config/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

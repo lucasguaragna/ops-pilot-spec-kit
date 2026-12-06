@@ -23,6 +23,7 @@ describe("defaultApiUrl", () => {
     assert.equal(defaultApiUrl({ VITE_OPSPILOT_API_URL: "https://api.test/" }), "https://api.test");
     assert.equal(defaultApiUrl({ VITE_OPSPILOT_API_URL: "nope" }), FALLBACK_API_URL);
     assert.equal(defaultApiUrl({}), FALLBACK_API_URL);
+    assert.equal(defaultApiUrl({ VITE_OPSPILOT_API_URL: "" }), FALLBACK_API_URL);
   });
 });
 
